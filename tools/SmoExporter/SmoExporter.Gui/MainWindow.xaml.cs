@@ -1,5 +1,6 @@
 using System.IO;
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -17,6 +18,7 @@ public partial class MainWindow : Window
     private string? _outputDirectory;
     private string? _blenderPath;
     private string? _configuredBlenderPath;
+    private string _language = "system";
     private bool _busy;
     private bool _resourceUiReady;
     private bool _updatingResourceTypes;
@@ -45,62 +47,158 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        ExporterSettings? settings = LoadSettings();
+        _language = settings?.Language is "en" or "ru" ? settings.Language : "system";
+        LanguageBox.SelectedIndex = _language == "ru" ? 1 : _language == "en" ? 2 : 0;
+        ExportText.Apply(Resources, _language);
         _resourceUiReady = true;
         SetSelectedResourceTypes(SmoExportResourceTypes.All);
         AnimationList.ItemsSource = _animations;
         LevelElementList.ItemsSource = _levelElements;
-        _configuredBlenderPath = LoadConfiguredBlenderPath();
+        _configuredBlenderPath = settings?.FbxBridgePath ?? settings?.BlenderPath;
         BlenderPathTextBox.Text = _configuredBlenderPath ?? string.Empty;
         CheckBlenderAvailability(writeLog: true);
-        AddLog("SmoExporter запущен.");
-        string[] arguments = Environment.GetCommandLineArgs().Skip(1).ToArray();
-        string? commandLineModel = arguments
-            .FirstOrDefault(argument => argument.EndsWith(".smo", StringComparison.OrdinalIgnoreCase) && File.Exists(argument));
-        if (commandLineModel is not null)
+        AddLog(L("Started"));
+        Loaded += OpenStartupModel;
+    }
+
+    private static string L(string key, params object?[] values) => ExportText.Get(key, values);
+
+    private void LanguageBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_resourceUiReady || LanguageBox.SelectedItem is not ComboBoxItem { Tag: string language })
+            return;
+        _language = language;
+        ExportText.Apply(Resources, _language);
+        CheckBlenderAvailability(writeLog: false);
+        if (_contentProfile is { } profile)
         {
-            string? viewerAnimationList = GetOption(arguments, "--viewer-animation-list");
-            LoadModel(commandLineModel, discoverAnimations: viewerAnimationList is null);
-            if (viewerAnimationList is not null)
-            {
-                if (GetEffectiveContentKind() == SmoExportContentKind.Character)
-                {
-                    LoadViewerAnimations(viewerAnimationList);
-                }
-                else
-                {
-                    try { File.Delete(viewerAnimationList); }
-                    catch { }
-                    AddLog("Каталог SAN из Viewer не используется для профиля уровня.");
-                }
-            }
+            UpdateAutomaticProfileLabel(profile);
+            StatusText.Text = L("OpenedSummary", Path.GetFileName(_sourcePath), GetContentKindDisplayName(profile.Kind),
+                profile.PhysicalMeshCount, profile.PlacementCount);
+            UpdateLevelProfileText();
+            UpdateLevelModeUi();
+            LevelElementList.Items.Refresh();
+        }
+        else
+        {
+            ModelPathText.Text = L("NoModel");
+            OutputPathTextBox.Text = _outputDirectory ?? L("NoOutput");
+            StatusText.Text = L("ChooseSource");
+        }
+        SaveSettings();
+    }
+
+    private void Model_DragOver(object sender, DragEventArgs e)
+    {
+        e.Effects = GetDroppedModel(e) is null ? DragDropEffects.None : DragDropEffects.Copy;
+        e.Handled = true;
+    }
+
+    private async void Model_Drop(object sender, DragEventArgs e)
+    {
+        e.Handled = true;
+        if (GetDroppedModel(e) is { } file)
+            await OpenModelAsync(file);
+    }
+
+    private string? GetDroppedModel(DragEventArgs e) => !_busy &&
+        e.Data.GetData(DataFormats.FileDrop) is string[] { Length: 1 } files &&
+        Path.GetExtension(files[0]).Equals(".smo", StringComparison.OrdinalIgnoreCase) ? files[0] : null;
+
+    private void OpenOutput_Click(object sender, RoutedEventArgs e)
+    {
+        if (_outputDirectory is not { } directory || !Directory.Exists(directory))
+            return;
+        try
+        {
+            Process.Start(new ProcessStartInfo(directory) { UseShellExecute = true })?.Dispose();
+        }
+        catch (System.ComponentModel.Win32Exception exception)
+        {
+            StatusText.Text = L("OpenOutputError", exception.Message);
         }
     }
 
-    private void SelectModel_Click(object sender, RoutedEventArgs e)
+    private async void OpenStartupModel(object sender, RoutedEventArgs e)
+    {
+        Loaded -= OpenStartupModel;
+        string[] arguments = Environment.GetCommandLineArgs().Skip(1).ToArray();
+        string? path = arguments.FirstOrDefault(argument => argument.EndsWith(".smo", StringComparison.OrdinalIgnoreCase));
+        if (path is not null)
+            await OpenModelAsync(path, GetOption(arguments, "--viewer-animation-list"));
+    }
+
+    private async void SelectModel_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new OpenFileDialog
         {
-            Title = "Выберите модель Sparkplug",
-            Filter = "Sparkplug model (*.smo)|*.smo|Все файлы (*.*)|*.*",
+            Title = L("ChooseModel"),
+            Filter = L("ModelFilter"),
             CheckFileExists = true,
             Multiselect = false
         };
         if (dialog.ShowDialog(this) != true)
             return;
 
-        LoadModel(dialog.FileName);
+        await OpenModelAsync(dialog.FileName);
     }
 
-    private void LoadModel(string path, bool discoverAnimations = true)
+    private async Task OpenModelAsync(string path, string? viewerAnimationList = null)
     {
-        _sourcePath = Path.GetFullPath(path);
-        SmoDocument document = SmoDocument.Load(_sourcePath);
-        _contentProfile = SmoExportContentProfileAnalyzer.Analyze(document);
+        if (_busy)
+            return;
+
+        SetBusy(true);
+        StatusText.Text = L("ReadingModel");
+        try
+        {
+            string fullPath = Path.GetFullPath(path);
+            var profile = await Task.Run(() =>
+            {
+                SmoDocument document = SmoDocument.Load(fullPath);
+                if (document.Diagnostics.FirstOrDefault(item => item.Severity == SmoDiagnosticSeverity.Error) is { } error)
+                    throw new InvalidDataException(error.Message);
+                return SmoExportContentProfileAnalyzer.Analyze(document);
+            });
+            ApplyOpenedModel(fullPath, profile);
+            if (GetEffectiveContentKind() == SmoExportContentKind.Character)
+            {
+                if (viewerAnimationList is null)
+                {
+                    DiscoverAnimations();
+                    AddLog(L("NearbyCount", _animations.Count));
+                }
+                else
+                    LoadViewerAnimations(viewerAnimationList);
+            }
+            else if (viewerAnimationList is not null)
+            {
+                DeleteTemporaryViewerManifest(viewerAnimationList);
+                AddLog(L("ViewerLevel"));
+            }
+        }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or SmoFormatException or
+            UnauthorizedAccessException or ArgumentException or InvalidOperationException)
+        {
+            StatusText.Text = L("OpenError") + exception.Message;
+            AddLog(StatusText.Text);
+            LogPanel.IsExpanded = true;
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+    }
+
+    private void ApplyOpenedModel(string path, SmoExportContentProfile profile)
+    {
+        _sourcePath = path;
+        _contentProfile = profile;
         _updatingContentMode = true;
         try
         {
-            AutoContentModeItem.Content =
-                $"Авто — {GetContentKindDisplayName(_contentProfile.Kind).ToLowerInvariant()}";
+            UpdateAutomaticProfileLabel(profile);
             ContentModeComboBox.SelectedIndex = 0;
         }
         finally
@@ -112,23 +210,22 @@ public partial class MainWindow : Window
             Path.GetFileNameWithoutExtension(_sourcePath) + "_export");
         ModelPathText.Text = _sourcePath;
         OutputPathTextBox.Text = _outputDirectory;
-        StatusText.Text = _contentProfile.Kind == SmoExportContentKind.Level
-            ? "Определён уровень. Выберите способ сборки сцены."
-            : "Определён персонаж. Результат будет сохранён в соседнюю папку экспорта.";
+        StatusText.Text = L("OpenedSummary", Path.GetFileName(path), GetContentKindDisplayName(profile.Kind),
+            profile.PhysicalMeshCount, profile.PlacementCount);
+        UpdateOutputButton();
         ResetButton.IsEnabled = true;
         SetSelectedResourceTypes(SmoExportResourceTypes.All);
         ResetAnimationCatalog();
         ApplyContentProfile(resetLevelState: true);
-        if (discoverAnimations && GetEffectiveContentKind() == SmoExportContentKind.Character)
-            DiscoverAnimations();
-        AddLog($"Выбран файл: {_sourcePath}");
-        AddLog($"Автоопределение: {_contentProfile.Kind} — {_contentProfile.Reason}. " +
-               $"Физических мешей: {_contentProfile.PhysicalMeshCount}; " +
-               $"размещений: {_contentProfile.PlacementCount}.");
-        if (discoverAnimations && GetEffectiveContentKind() == SmoExportContentKind.Character)
-            AddLog($"Найдено соседних SAN: {_animations.Count}.");
+        AddLog(L("OpenedFile", _sourcePath));
+        AddLog(StatusText.Text);
         UpdateExportAvailability();
     }
+
+    private void UpdateAutomaticProfileLabel(SmoExportContentProfile profile) =>
+        AutoContentModeItem.Content = L("AutomaticProfile", GetContentKindDisplayName(profile.Kind));
+
+    private void UpdateOutputButton() => OpenOutputButton.IsEnabled = !_busy && Directory.Exists(_outputDirectory);
 
     private void LoadViewerAnimations(string manifestPath)
     {
@@ -146,18 +243,18 @@ public partial class MainWindow : Window
                         {
                             PropertyNameCaseInsensitive = true
                         }) ?? throw new InvalidDataException(
-                            "Каталог анимаций Viewer пуст.");
+                            L("ViewerEmpty"));
                 if (catalog.Version != SmoAnimationCatalogManifest.CurrentVersion)
                 {
                     throw new InvalidDataException(
-                        $"Версия каталога анимаций Viewer {catalog.Version} не поддерживается.");
+                        L("ViewerVersion", catalog.Version));
                 }
 
                 IReadOnlyList<SmoAnimationCatalogEntry> entries =
                     catalog.Animations ?? throw new InvalidDataException(
-                        "В каталоге Viewer отсутствует список animations.");
+                        L("ViewerNoAnimations"));
                 declaredCount = entries.Count;
-                manifestKind = $"JSON-каталог v{catalog.Version}";
+                manifestKind = L("ViewerJson", catalog.Version);
                 foreach (SmoAnimationCatalogEntry entry in entries)
                 {
                     if (string.IsNullOrWhiteSpace(entry.Path) || !File.Exists(entry.Path))
@@ -183,25 +280,43 @@ public partial class MainWindow : Window
                     .Where(path => !string.IsNullOrWhiteSpace(path) && File.Exists(path))
                     .ToArray();
                 declaredCount = paths.Length;
-                manifestKind = "построчный legacy-список";
+                manifestKind = L("ViewerLegacy");
                 AddAnimationPaths(paths);
                 RefreshAnimationList();
             }
 
-            AnimationSourceText.Text = $"Получено из SmoViewer: {_animations.Count} SAN";
-            StatusText.Text += $" Viewer передал SAN: {_animations.Count}.";
-            AddLog($"Получен {manifestKind} из SmoViewer: " +
-                   $"загружено {_animations.Count} из {declaredCount} SAN. Автопоиск отключён.");
+            AnimationSourceText.Text = L("ViewerCount", _animations.Count);
+            StatusText.Text += L("ViewerStatus", _animations.Count);
+            AddLog(L("ViewerLoaded", manifestKind, _animations.Count, declaredCount));
         }
         catch (Exception exception)
         {
-            StatusText.Text += " Не удалось прочитать список анимаций Viewer.";
-            AddLog($"ОШИБКА чтения списка Viewer: {exception.Message}. Автопоиск не выполнялся.");
+            StatusText.Text += L("ViewerWarning");
+            AddLog(L("ViewerReadError", exception.Message));
         }
         finally
         {
-            try { File.Delete(manifestPath); }
-            catch { }
+            DeleteTemporaryViewerManifest(manifestPath);
+        }
+    }
+
+    private static void DeleteTemporaryViewerManifest(string path)
+    {
+        const string prefix = "smoviewer-animations-";
+        try
+        {
+            string fullPath = Path.GetFullPath(path);
+            string name = Path.GetFileNameWithoutExtension(fullPath);
+            if (string.Equals(Path.GetDirectoryName(fullPath), Path.TrimEndingDirectorySeparator(Path.GetTempPath()),
+                    StringComparison.OrdinalIgnoreCase) &&
+                Path.GetExtension(fullPath).Equals(".json", StringComparison.OrdinalIgnoreCase) &&
+                name.StartsWith(prefix, StringComparison.Ordinal) &&
+                Guid.TryParseExact(name.AsSpan(prefix.Length), "N", out _))
+                File.Delete(fullPath);
+        }
+        catch (Exception exception) when (exception is IOException or ArgumentException or UnauthorizedAccessException)
+        {
+            // The caller can still use the loaded model if temporary cleanup fails.
         }
     }
 
@@ -236,19 +351,7 @@ public partial class MainWindow : Window
                     IsSelected = selectedElements.Contains(element.MeshObjectIndex)
                 });
             }
-            bool automatic = GetSelectedContentMode() == "auto";
-            LevelProfileSummaryText.Text =
-                (automatic
-                    ? $"Определено автоматически: {_contentProfile.Reason}. "
-                    : $"Профиль уровня выбран вручную; автоопределение: " +
-                      $"{GetContentKindDisplayName(_contentProfile.Kind).ToLowerInvariant()} " +
-                      $"({_contentProfile.Reason}). ") +
-                $"Мешей {_contentProfile.PhysicalMeshCount}, размещений " +
-                $"{_contentProfile.PlacementCount}, ссылочных копий " +
-                $"{_contentProfile.SharedInstanceCount}.";
-            LevelElementSummaryText.Text =
-                $"Доступно уникальных физических мешей: {_allLevelElements.Count}. " +
-                "Список используется режимом раздельного экспорта.";
+            UpdateLevelProfileText();
             LevelElementFilterBox.Text = string.Empty;
             RefreshLevelElementList();
             if (resetLevelState)
@@ -263,6 +366,15 @@ public partial class MainWindow : Window
         UpdateLevelModeUi();
     }
 
+    private void UpdateLevelProfileText()
+    {
+        if (_contentProfile is not { } profile || GetEffectiveContentKind() != SmoExportContentKind.Level)
+            return;
+        LevelProfileSummaryText.Text = L("LevelCounts", profile.PhysicalMeshCount,
+            profile.PlacementCount, profile.SharedInstanceCount);
+        LevelElementSummaryText.Text = L("ElementCount", _allLevelElements.Count);
+    }
+
     private SmoExportSceneMode GetSelectedLevelMode()
     {
         if (LevelOnlyRadio.IsChecked == true)
@@ -270,7 +382,7 @@ public partial class MainWindow : Window
         if (LevelBakedRadio.IsChecked == true)
             return SmoExportSceneMode.LevelWithBakedObjects;
         if (LevelInstancesRadio.IsChecked == true)
-            return SmoExportSceneMode.LevelWithInstances;
+            return GetSelectedFormat() is "obj" or "pmx" ? SmoExportSceneMode.LevelWithBakedObjects : SmoExportSceneMode.LevelWithInstances;
         if (LevelSeparateRadio.IsChecked == true)
             return SmoExportSceneMode.SeparateMeshes;
         return SmoExportSceneMode.All;
@@ -293,15 +405,15 @@ public partial class MainWindow : Window
         LevelModeHintText.Text = GetSelectedLevelMode() switch
         {
             SmoExportSceneMode.LevelOnly =>
-                "Экспортируются физические меши SMO без reference-only размещений.",
+                L("LevelOnlyHint"),
             SmoExportSceneMode.LevelWithBakedObjects =>
-                "Каждое размещение получает независимую геометрию; файлы будут крупнее.",
+                L("BakedObjectsHint"),
             SmoExportSceneMode.LevelWithInstances =>
-                "GLB/FBX сохраняют одну геометрию и отдельные узлы-размещения.",
+                L("InstancesHint"),
             SmoExportSceneMode.SeparateMeshes =>
-                "Для каждого отмеченного меша будет создан самостоятельный файл.",
+                L("SeparateHint"),
             _ =>
-                "Сохраняются все поддерживаемые ресурсы и полная собранная сцена."
+                L("WholeHint")
         };
     }
 
@@ -368,19 +480,19 @@ public partial class MainWindow : Window
             TryFindDefaultBloomAnimationDirectory([_sourcePath], out string bloomDirectory))
         {
             AddAnimationsFromDirectory(bloomDirectory);
-            AnimationSourceText.Text = $"Автоподстановка Bloom: {bloomDirectory}";
-            AddLog($"Рядом с моделью нет SAN/ANM; подключена папка Bloom: {bloomDirectory}");
+            AnimationSourceText.Text = L("BloomFallback", bloomDirectory);
+            AddLog(L("BloomFallbackLog", bloomDirectory));
         }
         RefreshAnimationList();
-        StatusText.Text += $" Найдено SAN: {_animations.Count}.";
+        StatusText.Text += L("SanCount", _animations.Count);
     }
 
     private void AddAnimationFiles_Click(object sender, RoutedEventArgs e)
     {
         var dialog = new OpenFileDialog
         {
-            Title = "Добавить анимации",
-            Filter = "Sparkplug animations (*.san;*.anm)|*.san;*.anm|Все файлы (*.*)|*.*",
+            Title = L("AddClips"),
+            Filter = L("AnimationFiles"),
             CheckFileExists = true,
             Multiselect = true
         };
@@ -392,23 +504,23 @@ public partial class MainWindow : Window
             if (Path.GetExtension(file).Equals(".anm", StringComparison.OrdinalIgnoreCase))
                 AddAnimationsFromAnm(file, selected: true);
             else
-                AddAnimationFile(file, null, "Ручные SAN", selected: true);
+                AddAnimationFile(file, null, L("ManualClips"), selected: true);
         }
-        AnimationSourceText.Text = $"Добавлено вручную: {dialog.FileNames.Length}";
+        AnimationSourceText.Text = L("ManualAdded", dialog.FileNames.Length);
         RefreshAnimationList();
-        AddLog($"Добавлены SAN/ANM-файлы: {dialog.FileNames.Length}.");
+        AddLog(L("ManualAddedLog", dialog.FileNames.Length));
     }
 
     private void AddAnimationFolder_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new OpenFolderDialog { Title = "Папка с SAN/ANM-анимациями" };
+        var dialog = new OpenFolderDialog { Title = L("AnimationFolder") };
         if (dialog.ShowDialog(this) != true)
             return;
 
         AddAnimationsFromDirectory(dialog.FolderName);
         AnimationSourceText.Text = dialog.FolderName;
         RefreshAnimationList();
-        AddLog($"Просканирована папка SAN/ANM: {dialog.FolderName}");
+        AddLog(L("ScannedClips", dialog.FolderName));
     }
 
     private void AddAnimationPaths(IEnumerable<string> paths, bool selected = false)
@@ -439,10 +551,10 @@ public partial class MainWindow : Window
             AddAnimationFile(
                 san,
                 null,
-                $"{new DirectoryInfo(Path.GetDirectoryName(san)!).Name} · без ANM",
+                L("LooseSan", new DirectoryInfo(Path.GetDirectoryName(san)!).Name),
                 selected);
         }
-        AnimationSourceText.Text = $"Автопоиск: {directory}";
+        AnimationSourceText.Text = L("AnimationSearch", directory);
     }
 
     private static bool TryFindDefaultBloomAnimationDirectory(
@@ -609,7 +721,7 @@ public partial class MainWindow : Window
         if (AnimationFilterBox is not null)
             AnimationFilterBox.Clear();
         if (AnimationSourceText is not null)
-            AnimationSourceText.Text = "Анимации будут найдены рядом с моделью.";
+            AnimationSourceText.Text = L("NearbyAnimations");
     }
 
     private void AnimationFilter_Changed(object sender, TextChangedEventArgs e) =>
@@ -708,7 +820,7 @@ public partial class MainWindow : Window
     {
         var dialog = new OpenFolderDialog
         {
-            Title = "Выберите папку сохранения",
+            Title = L("ChooseOutput"),
             Multiselect = false,
             InitialDirectory = _outputDirectory ??
                 (_sourcePath is null ? null : Path.GetDirectoryName(_sourcePath))
@@ -717,12 +829,13 @@ public partial class MainWindow : Window
             return;
 
         _outputDirectory = dialog.FolderName;
+        UpdateOutputButton();
         OutputPathTextBox.Text = _outputDirectory;
         ResetButton.IsEnabled = true;
         StatusText.Text = _sourcePath is null
-            ? "Папка выбрана. Теперь выберите исходный SMO-файл."
-            : "Папка сохранения изменена. Можно экспортировать.";
-        AddLog($"Папка экспорта: {_outputDirectory}");
+            ? L("OutputSetNoModel")
+            : L("OutputSet");
+        AddLog(L("OutputPathLog", _outputDirectory));
     }
 
     private async void Export_Click(object sender, RoutedEventArgs e)
@@ -731,14 +844,14 @@ public partial class MainWindow : Window
             return;
 
         string selectedFormat = GetSelectedFormat();
-        if (selectedFormat is "fbx" or "all" &&
+        if (selectedFormat == "fbx" &&
             NativeFbxBridge.ResolveExecutable(_blenderPath) is null)
         {
             CheckBlenderAvailability(writeLog: false);
         }
-        if (selectedFormat is "fbx" or "all" && _blenderPath is null)
+        if (selectedFormat == "fbx" && _blenderPath is null)
         {
-            AddLog("ОШИБКА: FBX недоступен — нативный модуль не найден.");
+            AddLog(L("FbxDisabledError"));
             UpdateExportAvailability();
             return;
         }
@@ -761,6 +874,9 @@ public partial class MainWindow : Window
             string sourcePath = _sourcePath;
             string outputDirectory = _outputDirectory;
             string format = selectedFormat;
+            string? fbxBridgePath = _blenderPath;
+            bool bakeVertexColors = format != "pmx" && BakeVertexColorsCheckBox.IsChecked == true &&
+                (sceneResources & SmoExportResourceTypes.Textures) != 0;
             SmoExportSceneMode sceneMode =
                 GetEffectiveContentKind() == SmoExportContentKind.Level
                     ? GetSelectedLevelMode()
@@ -773,11 +889,9 @@ public partial class MainWindow : Window
                 ? _animations.Where(item => item.IsSelected)
                     .Select(item => item.Path).ToArray()
                 : [];
-            StatusText.Text = "Чтение SMO и подготовка выбранных ресурсов…";
-            AddLog($"Начат экспорт {Path.GetFileName(sourcePath)}; " +
-                   $"формат: {format.ToUpperInvariant()}; ресурсы: {sceneResources}; " +
-                   $"режим: {sceneMode}; выбрано SAN: {animations.Length}; " +
-                   $"отдельных мешей: {selectedMeshObjectIndices.Length}.");
+            StatusText.Text = L("Preparing");
+            AddLog(L("ExportStarted", Path.GetFileName(sourcePath), format.ToUpperInvariant(),
+                sceneResources, sceneMode, animations.Length, selectedMeshObjectIndices.Length));
             IProgress<string> progress = new Progress<string>(message =>
             {
                 StatusText.Text = message;
@@ -786,107 +900,67 @@ public partial class MainWindow : Window
 
             ExportResult result = await Task.Run(() =>
             {
-                progress.Report("Чтение структуры SMO…");
+                progress.Report(L("ReadStructure"));
                 SmoDocument document = SmoDocument.Load(sourcePath);
-                progress.Report("Декодирование выбранных типов ресурсов…");
+                progress.Report(L("DecodeResources"));
                 SmoExportScene scene = SmoSceneBuilder.Build(
                     document, new SmoExportOptions(
                         AnimationPaths: animations,
                         Resources: sceneResources,
                         SceneMode: sceneMode,
                         SelectedMeshObjectIndices:
-                            selectedMeshObjectIndices.ToHashSet()));
-                progress.Report($"Сцена подготовлена: уникальных meshes " +
-                    $"{scene.Meshes.Count}, размещений {scene.MeshPlacements.Count}, " +
-                    $"nodes {scene.Nodes.Count}, skins {scene.Skins.Count}, " +
-                    $"animations {scene.Animations.Count}.");
-                Directory.CreateDirectory(outputDirectory);
-                string stem = Path.GetFileNameWithoutExtension(sourcePath);
-                var files = new List<string>();
-                var warnings = scene.Warnings.ToList();
-
-                void WriteFormats(SmoExportScene exportScene, string fileStem)
+                            selectedMeshObjectIndices.ToHashSet())
+                    {
+                        BakeVertexColors = bakeVertexColors
+                    });
+                progress.Report(L("ScenePrepared", scene.Meshes.Count, scene.MeshPlacements.Count,
+                    scene.Nodes.Count, scene.Skins.Count, scene.Animations.Count));
+                SmoExportFormat formats = format switch
                 {
-                    if (format is "glb" or "all")
-                    {
-                        progress.Report($"Запись {fileStem}.glb…");
-                        string glb = Path.Combine(outputDirectory, fileStem + ".glb");
-                        GlbExporter.Export(exportScene, glb);
-                        files.Add(glb);
-                    }
-                    if (format is "fbx" or "all")
-                    {
-                        progress.Report($"Прямая запись {fileStem}.fbx нативным модулем…");
-                        string fbx = Path.Combine(outputDirectory, fileStem + ".fbx");
-                        FbxExporter.Export(exportScene, fbx, _blenderPath);
-                        files.Add(fbx);
-                        warnings.AddRange(FbxExporter.GetConversionNotes(exportScene));
-                    }
-                    if (format is "obj" or "all")
-                    {
-                        progress.Report($"Запись {fileStem}.obj…");
-                        string obj = Path.Combine(outputDirectory, fileStem + ".obj");
-                        ObjExporter.Export(exportScene, obj);
-                        files.Add(obj);
-                    }
-                }
-
-                if (sceneMode == SmoExportSceneMode.SeparateMeshes)
-                {
-                    foreach (var variant in scene.Meshes.Where(mesh => selectedMeshObjectIndices.Contains(mesh.ObjectIndex)))
-                    {
-                        SmoExportScene single =
-                            SmoExportSceneSplitter.CreateSingleMeshScene(
-                                scene, variant.VariantKey);
-                        SmoExportMesh mesh = single.Meshes[0];
-                        string fileStem = $"{stem}_{SafeFileName(mesh.Name)}_{mesh.ObjectIndex}_model_{mesh.RenderableObjectIndex}";
-                        WriteFormats(single, fileStem);
-                    }
-                }
-                else
-                {
-                    WriteFormats(scene, stem);
-                }
+                    "fbx" => SmoExportFormat.Fbx,
+                    "obj" => SmoExportFormat.Obj,
+                    "pmx" => SmoExportFormat.Pmx,
+                    "all" => SmoExportFormat.All,
+                    _ => SmoExportFormat.Glb
+                };
+                var files = SmoExportFiles.Write(scene, outputDirectory, formats, fbxBridgePath,
+                    path => progress.Report(L("WritingFile", Path.GetFileName(path))));
+                var warnings = files.SelectMany(file => file.Warnings.Concat(file.Notes)).Distinct().ToList();
 
                 int sharedInstances = scene.MeshPlacements.Count(placement =>
                     placement.IsSharedInstance);
-                if ((format is "obj" or "all") && sharedInstances > 0)
+                if (sharedInstances > 0 && files.Any(file => file.Format == SmoExportFormat.Obj && file.Error is null))
                 {
-                    warnings.Add(
-                        $"OBJ не поддерживает mesh-инстансы: {sharedInstances} " +
-                        "ссылочных размещений запечены в независимые вершины. " +
-                        "GLB/FBX в том же экспорте сохраняют ссылки, если выбран соответствующий режим.");
+                    warnings.Add(L("ObjExpanded", sharedInstances));
                 }
-                return new ExportResult(
-                    scene.Meshes.Count,
-                    scene.MeshPlacements.Count,
-                    scene.Nodes.Count,
-                    scene.Skins.Count,
-                    scene.Animations.Count,
-                    warnings,
-                    files);
+                return new ExportResult(warnings, files);
             });
 
-            StatusText.Text =
-                $"Готово: уникальных мешей {result.MeshCount}, размещений " +
-                $"{result.PlacementCount}, узлов {result.NodeCount}, " +
-                $"скинов {result.SkinCount}, анимаций {result.AnimationCount}; " +
-                $"предупреждений: {result.Warnings.Count}. " +
-                $"Папка: {outputDirectory}";
+            int successful = result.Files.Count(file => file.Error is null);
+            int failed = result.Files.Count - successful;
+            if (failed > 0 || result.Warnings.Count > 0)
+                LogPanel.IsExpanded = true;
+            StatusText.Text = failed == 0
+                ? L("Finished", successful, outputDirectory)
+                : L("FinishedPartial", successful, failed);
             foreach (string warning in result.Warnings)
-                AddLog("ПРЕДУПРЕЖДЕНИЕ: " + warning);
-            foreach (string file in result.Files)
-                AddLog($"Создан {Path.GetFileName(file)} ({new FileInfo(file).Length:N0} байт).");
-            AddLog("Экспорт успешно завершён.");
+                AddLog(L("WarningPrefix") + warning);
+            foreach (var file in result.Files)
+            {
+                AddLog(file.Error is null
+                    ? L("WrittenFile", file.Path)
+                    : L("FailedFile", file.Path, file.Error));
+            }
         }
         catch (Exception exception)
         {
-            StatusText.Text = "Ошибка экспорта: " + exception.Message;
-            AddLog($"ОШИБКА {exception.GetType().Name}: {exception.Message}");
+            LogPanel.IsExpanded = true;
+            StatusText.Text = L("ExportErrorPrefix") + exception.Message;
+            AddLog(L("ExportErrorLog", exception.GetType().Name, exception.Message));
             MessageBox.Show(
                 this,
                 exception.Message,
-                "Ошибка экспорта",
+                L("ExportError"),
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
         }
@@ -900,14 +974,16 @@ public partial class MainWindow : Window
     {
         _sourcePath = null;
         _outputDirectory = null;
+        UpdateOutputButton();
         _contentProfile = null;
-        ModelPathText.Text = "Файл не выбран";
-        OutputPathTextBox.Text = "Не выбрана";
+        ModelPathText.Text = L("NoModel");
+        OutputPathTextBox.Text = L("NoOutput");
         FormatComboBox.SelectedIndex = 0;
+        BakeVertexColorsCheckBox.IsChecked = false;
         _updatingContentMode = true;
         try
         {
-            AutoContentModeItem.Content = "Авто";
+            AutoContentModeItem.Content = L("Automatic");
             ContentModeComboBox.SelectedIndex = 0;
         }
         finally
@@ -920,8 +996,8 @@ public partial class MainWindow : Window
         ApplyContentProfile();
         SetSelectedResourceTypes(SmoExportResourceTypes.All);
         ExportLog.Items.Clear();
-        AddLog("Форма очищена.");
-        StatusText.Text = "Выберите исходный SMO-файл.";
+        AddLog(L("FormCleared"));
+        StatusText.Text = L("ChooseSource");
         ResetButton.IsEnabled = false;
         UpdateExportAvailability();
     }
@@ -930,6 +1006,8 @@ public partial class MainWindow : Window
     {
         _busy = busy;
         SelectButton.IsEnabled = !busy;
+        LanguageBox.IsEnabled = !busy;
+        UpdateOutputButton();
         ResetButton.IsEnabled = !busy && _sourcePath is not null;
         FormatComboBox.IsEnabled = !busy;
         ContentModeComboBox.IsEnabled = !busy;
@@ -969,13 +1047,9 @@ public partial class MainWindow : Window
 
         string selectedMode = GetSelectedContentMode();
         StatusText.Text = selectedMode == "auto"
-            ? $"Автоматически определён {GetContentKindDisplayName(effectiveKind).ToLowerInvariant()}."
-            : $"Ручной профиль: {GetContentKindDisplayName(effectiveKind).ToLowerInvariant()}. " +
-              $"Автоопределение: {GetContentKindDisplayName(_contentProfile.Kind).ToLowerInvariant()}.";
-        AddLog(selectedMode == "auto"
-            ? $"Включено автоопределение профиля: {effectiveKind}."
-            : $"Профиль вручную изменён на {effectiveKind}; " +
-              $"автоопределение сохранено: {_contentProfile.Kind} — {_contentProfile.Reason}.");
+            ? L("AutoProfile", GetContentKindDisplayName(effectiveKind).ToLowerInvariant())
+            : L("ManualProfile", GetContentKindDisplayName(effectiveKind), GetContentKindDisplayName(_contentProfile.Kind));
+        AddLog(StatusText.Text);
         UpdateExportAvailability();
     }
 
@@ -987,30 +1061,19 @@ public partial class MainWindow : Window
         bool objOnly = format == "obj";
         SkeletonResourceCheckBox.IsEnabled = !objOnly && !_busy;
         ServiceNodesResourceCheckBox.IsEnabled = !objOnly && !_busy;
-        AnimationsResourceCheckBox.IsEnabled = !objOnly && !_busy;
+        AnimationsResourceCheckBox.IsEnabled = format is not ("obj" or "pmx") && !_busy;
         MeshesResourceCheckBox.IsEnabled = !_busy;
         MaterialsResourceCheckBox.IsEnabled = !_busy;
         TexturesResourceCheckBox.IsEnabled = !_busy;
-        if (objOnly && GetEffectiveContentKind() != SmoExportContentKind.Level)
-        {
-            SmoExportResourceTypes compatible = GetSelectedResourceTypes() &
-                (SmoExportResourceTypes.Meshes |
-                 SmoExportResourceTypes.Materials |
-                 SmoExportResourceTypes.Textures);
-            SetSelectedResourceTypes(compatible);
-        }
-
-        bool supportsInstances = format is "glb" or "fbx";
-        LevelInstancesRadio.IsEnabled = supportsInstances && !_busy;
-        if (!supportsInstances && LevelInstancesRadio.IsChecked == true)
-            LevelBakedRadio.IsChecked = true;
+        LevelInstancesRadio.IsEnabled = format is not ("obj" or "pmx") && !_busy;
+        UpdateAnimationControlsState();
         UpdateLevelModeUi();
     }
 
     private void CheckBlender_Click(object sender, RoutedEventArgs e)
     {
         _configuredBlenderPath = null;
-        SaveConfiguredBlenderPath(null);
+        SaveSettings();
         BlenderPathTextBox.Text = string.Empty;
         CheckBlenderAvailability(writeLog: true);
     }
@@ -1022,11 +1085,11 @@ public partial class MainWindow : Window
     {
         var dialog = new OpenFileDialog
         {
-            Title = "Укажите исполняемый файл Blender",
-            Filter = "Blender (blender.exe)|blender.exe|Исполняемые файлы (*.exe)|*.exe",
+            Title = L("BridgeChoose"),
+            Filter = L("BridgeFilter"),
             CheckFileExists = true,
             Multiselect = false,
-            FileName = "blender.exe",
+            FileName = "SmoFbxBridge.exe",
             InitialDirectory = _blenderPath is null ? null : Path.GetDirectoryName(_blenderPath)
         };
         if (dialog.ShowDialog(this) != true)
@@ -1051,24 +1114,24 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(enteredPath))
         {
             _configuredBlenderPath = null;
-            SaveConfiguredBlenderPath(null);
+            SaveSettings();
             CheckBlenderAvailability(writeLog: true);
             return;
         }
 
-        string? resolved = NativeFbxBridge.ResolveExecutable(enteredPath);
+        string? resolved = NativeFbxBridge.ResolveCandidate(enteredPath);
         if (resolved is null)
         {
             MessageBox.Show(this,
-                "В указанном месте не найден blender.exe. Укажите папку установки Blender или сам файл blender.exe.",
-                "Blender не найден", MessageBoxButton.OK, MessageBoxImage.Warning);
-            AddLog($"Указанный путь Blender недействителен: {enteredPath}");
+                L("BridgeInvalid"),
+                L("BridgeMissing"), MessageBoxButton.OK, MessageBoxImage.Warning);
+            AddLog(L("BridgeInvalidLog", enteredPath));
             return;
         }
 
         _configuredBlenderPath = resolved;
         BlenderPathTextBox.Text = resolved;
-        SaveConfiguredBlenderPath(resolved);
+        SaveSettings();
         CheckBlenderAvailability(writeLog: true);
         BlenderSettingsPopup.IsOpen = false;
     }
@@ -1078,38 +1141,35 @@ public partial class MainWindow : Window
         _blenderPath = FbxExporter.FindNativeBridgeExecutable(_configuredBlenderPath);
         bool found = _blenderPath is not null;
         bool manuallyConfigured = found &&
-            NativeFbxBridge.ResolveExecutable(_configuredBlenderPath)?.Equals(
+            NativeFbxBridge.ResolveCandidate(_configuredBlenderPath)?.Equals(
                 _blenderPath, StringComparison.OrdinalIgnoreCase) == true;
         if (found)
             BlenderPathTextBox.Text = _blenderPath!;
         BlenderStatusDot.Fill = found ? Brushes.SeaGreen : Brushes.Firebrick;
         BlenderSummaryText.Foreground = found ? Brushes.SeaGreen : Brushes.Firebrick;
-        BlenderSummaryText.Text = found ? "Найден" : "Не найден";
+        BlenderSummaryText.Text = found ? L("Found") : L("NotFound");
         BlenderSummaryText.ToolTip = found
-            ? $"Blender найден: {_blenderPath}"
-            : "Нативный модуль FBX не найден рядом с программой.";
+            ? L("BridgeFound", _blenderPath)
+            : L("BridgeMissingNearby");
         BlenderStatusText.Foreground = found ? Brushes.SeaGreen : Brushes.Firebrick;
         BlenderStatusText.Text = found
-            ? $"Blender {(manuallyConfigured ? "указан вручную" : "найден автоматически")}: {_blenderPath}. FBX доступен."
-            : "Нативный модуль FBX не найден; проверьте комплект поставки программы.";
+            ? L(manuallyConfigured ? "ManualBridge" : "AutomaticBridge", _blenderPath)
+            : L("BridgeVerifyInstall");
         FbxFormatItem.IsEnabled = found;
-        AllFormatsItem.IsEnabled = found;
-        if (!found && GetSelectedFormat() is "fbx" or "all")
+        if (!found && GetSelectedFormat() == "fbx")
             FormatComboBox.SelectedIndex = 0;
         if (writeLog)
-            AddLog(found ? $"Нативный модуль FBX найден: {_blenderPath}" : "Нативный модуль FBX не найден; FBX отключён.");
+            AddLog(found ? L("BridgeFoundLog", _blenderPath) : L("BridgeDisabledLog"));
         UpdateExportAvailability();
     }
 
-    private static string? LoadConfiguredBlenderPath()
+    private static ExporterSettings? LoadSettings()
     {
         try
         {
             if (!File.Exists(SettingsPath))
                 return null;
-            ExporterSettings? settings = JsonSerializer.Deserialize<ExporterSettings>(
-                File.ReadAllText(SettingsPath));
-            return settings?.BlenderPath;
+            return JsonSerializer.Deserialize<ExporterSettings>(File.ReadAllText(SettingsPath));
         }
         catch
         {
@@ -1117,7 +1177,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void SaveConfiguredBlenderPath(string? path)
+    private void SaveSettings()
     {
         try
         {
@@ -1125,12 +1185,13 @@ public partial class MainWindow : Window
             Directory.CreateDirectory(directory);
             string temporaryPath = SettingsPath + ".tmp";
             File.WriteAllText(temporaryPath,
-                JsonSerializer.Serialize(new ExporterSettings(path), new JsonSerializerOptions { WriteIndented = true }));
+                JsonSerializer.Serialize(new ExporterSettings(_configuredBlenderPath, _language),
+                    new JsonSerializerOptions { WriteIndented = true }));
             File.Move(temporaryPath, SettingsPath, overwrite: true);
         }
         catch (Exception exception)
         {
-            AddLog($"Не удалось сохранить путь Blender: {exception.Message}");
+            AddLog(L("SettingsSaveError", exception.Message));
         }
     }
 
@@ -1153,20 +1214,23 @@ public partial class MainWindow : Window
     }
 
     private static string GetContentKindDisplayName(SmoExportContentKind kind) =>
-        kind == SmoExportContentKind.Level ? "Уровень" : "Персонаж";
+        kind == SmoExportContentKind.Level ? L("Level") : L("Character");
 
     private void UpdateExportAvailability()
     {
         if (ExportButton is null) return;
         string selectedFormat = GetSelectedFormat();
-        bool needsBlender = selectedFormat is "fbx" or "all";
+        BakeVertexColorsCheckBox.IsEnabled = selectedFormat != "pmx" && !_busy && _sourcePath is not null &&
+            (GetResourcesForCurrentProfile() & SmoExportResourceTypes.Textures) != 0;
+        BakeVertexColorsCheckBox.ToolTip = L(selectedFormat == "pmx" ? "PmxBakeHelp" : "BakeHelp");
+        bool needsBlender = selectedFormat == "fbx";
         string? resourceValidationIssue = GetExportValidationIssue(selectedFormat);
         ExportButton.IsEnabled = !_busy && _sourcePath is not null &&
             _outputDirectory is not null && resourceValidationIssue is null &&
             (!needsBlender || _blenderPath is not null);
         ExportButton.ToolTip = resourceValidationIssue ??
             (needsBlender && _blenderPath is null
-                ? "В комплекте программы отсутствует нативный модуль FBX."
+                ? L("BridgeMissingTooltip")
                 : null);
     }
 
@@ -1226,10 +1290,22 @@ public partial class MainWindow : Window
     }
 
     private void SelectAllResourceTypes_Click(object sender, RoutedEventArgs e) =>
-        SetSelectedResourceTypes(SmoExportResourceTypes.All);
+        SetVisibleResourceTypes(SmoExportResourceTypes.All);
 
     private void ClearResourceTypes_Click(object sender, RoutedEventArgs e) =>
-        SetSelectedResourceTypes(SmoExportResourceTypes.None);
+        SetVisibleResourceTypes(SmoExportResourceTypes.None);
+
+    private void SetVisibleResourceTypes(SmoExportResourceTypes resources)
+    {
+        const SmoExportResourceTypes objResources = SmoExportResourceTypes.Meshes |
+            SmoExportResourceTypes.Materials | SmoExportResourceTypes.Textures;
+        if (GetSelectedFormat() == "obj")
+            resources = (resources & objResources) | (GetSelectedResourceTypes() & ~objResources);
+        else if (GetSelectedFormat() == "pmx")
+            resources = (resources & ~SmoExportResourceTypes.Animations) |
+                (GetSelectedResourceTypes() & SmoExportResourceTypes.Animations);
+        SetSelectedResourceTypes(resources);
+    }
 
     private void SetSelectedResourceTypes(SmoExportResourceTypes resources)
     {
@@ -1285,16 +1361,19 @@ public partial class MainWindow : Window
     {
         bool hasMeshes = (resources & SmoExportResourceTypes.Meshes) != 0;
         bool hasSkeleton = (resources & SmoExportResourceTypes.Skeleton) != 0;
-        if ((selectedFormat is "obj" or "all") && !hasMeshes)
+        if ((selectedFormat is "obj" or "pmx" or "all") && !hasMeshes)
         {
-            return selectedFormat == "all"
-                ? "Режим «Все форматы» включает OBJ. Включите ресурс «Меши»."
-                : "Для экспорта OBJ включите ресурс «Меши».";
+            return selectedFormat switch
+            {
+                "all" => L("AllNeedsMeshes"),
+                "pmx" => L("PmxNeedsMeshes"),
+                _ => L("ObjNeedsMeshes")
+            };
         }
 
         return hasMeshes || hasSkeleton
             ? null
-            : "Выберите хотя бы «Меши» или «Деформирующие кости».";
+            : L("NeedMeshesOrSkeleton");
     }
 
     private string? GetExportValidationIssue(string selectedFormat)
@@ -1306,16 +1385,10 @@ public partial class MainWindow : Window
         }
 
         SmoExportSceneMode mode = GetSelectedLevelMode();
-        if (mode == SmoExportSceneMode.LevelWithInstances &&
-            selectedFormat is not ("glb" or "fbx"))
-        {
-            return "Mesh-инстансы поддерживаются только GLB и FBX; " +
-                   "для OBJ выберите режим без ссылок.";
-        }
         if (mode == SmoExportSceneMode.SeparateMeshes &&
             !_allLevelElements.Any(item => item.IsSelected))
         {
-            return "Отметьте хотя бы один меш для раздельного экспорта.";
+            return L("NeedSelectedMesh");
         }
         return null;
     }
@@ -1334,11 +1407,14 @@ public partial class MainWindow : Window
     private static SmoExportResourceTypes GetSceneResourcesForFormat(
         string selectedFormat,
         SmoExportResourceTypes resources) =>
-        selectedFormat == "obj"
-            ? resources & (SmoExportResourceTypes.Meshes |
-                           SmoExportResourceTypes.Materials |
-                           SmoExportResourceTypes.Textures)
-            : resources;
+        selectedFormat switch
+        {
+            "obj" => resources & (SmoExportResourceTypes.Meshes |
+                                  SmoExportResourceTypes.Materials |
+                                  SmoExportResourceTypes.Textures),
+            "pmx" => resources & ~SmoExportResourceTypes.Animations,
+            _ => resources
+        };
 
     private void UpdateAnimationControlsState()
     {
@@ -1346,7 +1422,7 @@ public partial class MainWindow : Window
             return;
 
         AnimationSelectionPanel.IsEnabled =
-            !_busy && AnimationsResourceCheckBox.IsChecked == true;
+            !_busy && GetSelectedFormat() is not ("obj" or "pmx") && AnimationsResourceCheckBox.IsChecked == true;
     }
 
     private void AddLog(string message)
@@ -1370,27 +1446,11 @@ public partial class MainWindow : Window
         AnimationList.Items.Refresh();
     }
 
-    private static string SafeFileName(string value)
-    {
-        HashSet<char> invalid = Path.GetInvalidFileNameChars().ToHashSet();
-        string result = new(value.Select(character =>
-            invalid.Contains(character) || char.IsControl(character)
-                ? '_'
-                : character).ToArray());
-        result = result.Trim().TrimEnd('.');
-        return string.IsNullOrWhiteSpace(result) ? "mesh" : result;
-    }
-
     private sealed record ExportResult(
-        int MeshCount,
-        int PlacementCount,
-        int NodeCount,
-        int SkinCount,
-        int AnimationCount,
         IReadOnlyList<string> Warnings,
-        IReadOnlyList<string> Files);
+        IReadOnlyList<SmoExportFileResult> Files);
 
-    private sealed record ExporterSettings(string? BlenderPath);
+    private sealed record ExporterSettings(string? FbxBridgePath, string? Language, string? BlenderPath = null);
 
     private sealed class AnimationChoice(string path, string display, bool selected)
     {
@@ -1402,7 +1462,11 @@ public partial class MainWindow : Window
     private sealed class LevelElementChoice(SmoExportElementInfo element)
     {
         public int MeshObjectIndex { get; } = element.MeshObjectIndex;
-        public string Display { get; } = element.Display;
+        public string Display => $"[{element.MeshObjectIndex}] " +
+            (string.IsNullOrWhiteSpace(element.Name) ? $"mesh_{element.MeshObjectIndex}" : element.Name) +
+            (string.IsNullOrWhiteSpace(element.OwnerName) || element.OwnerName.Equals(element.Name, StringComparison.OrdinalIgnoreCase)
+                ? string.Empty : $" · {element.OwnerName}") +
+            (element.PlacementCount > 1 ? L("ElementPlacementCount", element.PlacementCount) : string.Empty);
         public bool IsSelected { get; set; }
     }
 }

@@ -11,6 +11,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\SmoExporter.Core\SmoExporter.Core.csproj" />
+    <EmbeddedResource Include="Strings.en.json;Strings.ru.json" WithCulture="false" />
   </ItemGroup>
   <ItemGroup>
     <Content Include="..\..\FbxBridge.Native\build\bin\Release\SmoFbxBridge.exe"

@@ -105,6 +105,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/WinxRemix/Build-Probe.
 
 Нужны Python 3, Git, MSVC C++ и Windows SDK. Подготовка получает недостающие внешние исходники; последующая сборка проверяет закреплённые зависимости.
 
+Для SDK RTX Remix 1.6.1 укажите `-RemixVersion 1.6.1` в обеих командах.
+Этот профиль использует [отдельный lock](dependencies-1.6.1.json), копию C SDK
+0.6.5 и generated includes в `local-data/rtx-remix/dependencies-1.6.1/include`.
+По умолчанию подготовка получает закреплённую ревизию в
+`local-data/rtx-remix/upstream/dxvk-remix-1.6.1`. Для уже скачанного checkout
+передайте его путь через `-RemixSourceDirectory` в обе команды.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/WinxRemix/Prepare-Dependencies.ps1 -RemixVersion 1.6.1
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/WinxRemix/Build-Probe.ps1 -RemixVersion 1.6.1 -OutputDirectory artifacts/WinxRemix/build-check-1.6.1
+```
+
+Манифест сборки 1.6.1 записывает SDK, ревизию, lock и generated metadata,
+а также связывает журнал компилятора с данными MSVC, записанными перед сборкой.
+Команды готовят только зависимости и DLL адаптера. Для запуска нужен отдельный
+совместимый комплект клиента, сервера и renderer.
+
 ## Границы прототипа
 
 `-AutoSurfaceRoles` включает экспериментальную передачу совпадающих проходов через Remix API. **USD capture в этом режиме пока отключён от рабочего сценария: известен access violation в x64 Remix.** Скриншоты и диагностика адаптера имеют отдельный путь. Полная совместимость сцен, освещения и skin ещё не заявлена.

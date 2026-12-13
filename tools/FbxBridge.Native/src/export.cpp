@@ -11,9 +11,12 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -196,10 +199,10 @@ template<class T> bool SameArray(const std::vector<T>& a, const std::vector<T>& 
     return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
 }
 
-bool SameRigidGeometry(const MeshData& a, const MeshData& b)
+bool SamePhysicalGeometry(const MeshData& a, const MeshData& b)
 {
     return a.objectId == b.objectId && SameArray(a.positions,b.positions) && SameArray(a.normals,b.normals)
-        && SameArray(a.uv0,b.uv0) && SameArray(a.uv1,b.uv1) && SameArray(a.colors,b.colors) && SameArray(a.indices,b.indices);
+        && SameArray(a.uv1,b.uv1) && SameArray(a.indices,b.indices);
 }
 
 struct NodeData
@@ -1009,26 +1012,49 @@ void ExportScene(const ExportData& data, const fs::path& outputPath, const fs::p
         FbxNode* node{};
     };
     std::unordered_map<std::int32_t, MeshAsset> meshAssets;
-    std::unordered_map<std::int32_t, std::pair<const MeshData*, FbxMesh*>> rigidGeometry;
+    std::unordered_map<std::int32_t, std::vector<std::pair<const MeshData*, FbxMesh*>>> rigidGeometry;
     bool bakeMeshInstances =
         data.sceneMode == SceneModeLevelWithBakedObjects;
+    using MaterialKey = std::tuple<std::array<std::uint32_t, 4>, bool,
+        std::optional<std::int32_t>, std::optional<std::int32_t>>;
+    std::map<MaterialKey, FbxSurfaceMaterial*> materials;
+    const bool includeMaterials = (data.resources & ResourceMaterials) != 0;
+    const bool includeTextures = (data.resources & ResourceTextures) != 0;
+    auto textureIndex = [&](const std::optional<TextureData>& texture) -> std::optional<std::int32_t>
+    {
+        return includeTextures && texture ? std::optional(texture->objectIndex) : std::nullopt;
+    };
     for (std::size_t index = 0; index < data.meshes.size(); ++index)
     {
         const MeshData& source = data.meshes[index];
         FbxMesh* attribute = nullptr;
         if (!bakeMeshInstances && source.skinObjectIndex < 0)
         {
-            auto found = rigidGeometry.find(source.objectIndex);
-            if (found == rigidGeometry.end())
-                found = rigidGeometry.emplace(source.objectIndex, std::make_pair(&source, BuildMeshAttribute(state, source))).first;
-            else if (!SameRigidGeometry(*found->second.first, source))
-                throw std::runtime_error("FBX variants disagree about the same physical mesh geometry.");
-            attribute = found->second.second;
+            auto& variants = rigidGeometry[source.objectIndex];
+            if (!variants.empty() && variants.front().first->objectId != source.objectId)
+                throw std::runtime_error("FBX variants disagree about the source mesh identity.");
+            auto found = std::find_if(variants.begin(), variants.end(), [&](const auto& variant)
+            {
+                return SamePhysicalGeometry(*variant.first, source) && SameArray(variant.first->uv0, source.uv0)
+                    && SameArray(variant.first->colors, source.colors);
+            });
+            if (found == variants.end())
+                attribute = variants.emplace_back(&source, BuildMeshAttribute(state, source)).second;
+            else
+                attribute = found->second;
         }
-        FbxSurfaceMaterial* material =
-            (data.resources & ResourceMaterials) != 0
-                ? BuildMaterial(state, source, index)
-                : nullptr;
+        FbxSurfaceMaterial* material = nullptr;
+        if (includeMaterials)
+        {
+            const Vec4& color = source.materialColor;
+            MaterialKey key{{std::bit_cast<std::uint32_t>(color.x), std::bit_cast<std::uint32_t>(color.y),
+                std::bit_cast<std::uint32_t>(color.z), std::bit_cast<std::uint32_t>(color.w)},
+                source.usesAlpha, textureIndex(source.texture), textureIndex(source.effectTexture)};
+            auto [entry, inserted] = materials.try_emplace(key, nullptr);
+            if (inserted)
+                entry->second = BuildMaterial(state, source, index);
+            material = entry->second;
+        }
         if (!meshAssets.emplace(
                 source.transportIndex,
                 MeshAsset{&source, attribute, material, index}).second)

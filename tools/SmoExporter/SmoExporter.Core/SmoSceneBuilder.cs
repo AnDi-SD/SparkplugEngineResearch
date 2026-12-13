@@ -52,6 +52,7 @@ public static class SmoSceneBuilder
         var geometry = new Dictionary<int, ExportGeometry>();
         var variants = new Dictionary<SmoExportMeshKey, SmoExportMesh>();
         var seenMeshes = new HashSet<int>();
+        var reportedMaterials = new HashSet<int>();
         foreach (var occurrence in prepared?.Meshes ?? Array.Empty<SmoViewer.Scene.SmoSceneMesh>())
         {
             var source = occurrence.Mesh;
@@ -86,7 +87,16 @@ public static class SmoSceneBuilder
             {
                 if (!geometry.TryGetValue(source.ObjectIndex, out var converted))
                     geometry.Add(source.ObjectIndex, converted = ConvertGeometry(source, includeMaterials));
-                var texture = includeTextures && occurrence.Texture is not null ? ExportTexture(occurrence.Texture) : null;
+                SmoTexture? baseTexture = includeTextures ? occurrence.Texture ?? GetOpaqueBaseTexture(occurrence) : null;
+                var texture = baseTexture is not null ? ExportTexture(baseTexture) : null;
+                if (includeTextures && occurrence.LoadedMaterial is { } material && reportedMaterials.Add(material.ObjectIndex))
+                {
+                    if (material.Passes.Count > 1 || material.Passes.Any(pass => pass.Layers.Count > 1))
+                        warnings.Add(LayerProjectionWarning(material.ObjectIndex));
+                    if (material.ColorControllerId != 0 || material.Passes.Any(pass => pass.Layers.Any(layer =>
+                        layer.Animation is not null || layer.UvEnabled)))
+                        warnings.Add($"MATERIAL_ANIMATION_NOT_EXPORTED: Material [{material.ObjectIndex}] uses a color, texture or UV controller.");
+                }
                 Vector4 color = includeMaterials ? occurrence.LoadedMaterial?.Colors[1] ?? Vector4.One : Vector4.One;
                 if (includeMaterials && texture is null && converted.UniformDiffuse is Vector4 diffuse) color = diffuse;
                 if (texture is not null && HasVertexColorTextureModulation(occurrence) &&
@@ -103,7 +113,11 @@ public static class SmoSceneBuilder
                     converted.Positions, converted.Normals, converted.Uv0, converted.Uv1, converted.Colors,
                     exportSkin ? converted.Weights : [], exportSkin ? converted.Joints : [], converted.Triangles,
                     texture, null, color, alpha, exportSkin ? occurrence.SkinObjectIndex : null, parent, worldExport, localExport)
-                { RenderableObjectIndex = renderableIndex, LoadedMaterial = occurrence.LoadedMaterial };
+                {
+                    RenderableObjectIndex = renderableIndex,
+                    LoadedMaterial = occurrence.LoadedMaterial,
+                    MaterialDraw = occurrence.MaterialDraw
+                };
                 variants.Add(key, mesh);meshes.Add(mesh);
             }
             var container = loaded.RenderContainersByObjectIndex[occurrence.OccurrenceKey!.Value.ContainerObjectIndex];
@@ -120,13 +134,29 @@ public static class SmoSceneBuilder
         var animations = includeAnimations ? BuildAnimations(options.AnimationPaths, nodes, warnings) : [];
         string sourcePath = document.SourcePath ?? "memory.smo";
         string hash = Convert.ToHexString(SHA256.HashData(document.Data.Span));
-        return new SmoExportScene(sourcePath, hash, document.Header.PlatformMask, resources, options.SceneMode,
+        var scene = new SmoExportScene(sourcePath, hash, document.Header.PlatformMask, resources, options.SceneMode,
             meshes, placements, nodes, skins, animations, warnings.Distinct().ToArray());
+        return options.BakeVertexColors ? SmoBakedTextures.Apply(scene, options.BakedTextureSize) : scene;
     }
 
     private sealed record ExportGeometry(Vector3[] Positions, Vector3[] Normals,
         Vector2[] Uv0, Vector2[] Uv1, Vector4[] Colors, Vector4[] Weights, Vector4[] Joints,
         uint[] Triangles, Vector4? UniformDiffuse);
+
+    internal static string LayerProjectionWarning(int materialIndex) =>
+        $"MATERIAL_LAYERS_NOT_PROJECTED: Material [{materialIndex}] uses multiple passes or layers. The export writes its base texture projection.";
+
+    private static SmoTexture? GetOpaqueBaseTexture(SmoViewer.Scene.SmoSceneMesh occurrence)
+    {
+        if (occurrence.MaterialDraw?.Passes is not [var basePass, _, ..] ||
+            basePass.Raster is not { KnownMask: 65535, SourceBlend: 2, DestinationBlend: 1 } ||
+            basePass.Raster.AlphaTest != 0 && basePass.Raster is not { AlphaFunction: 7, AlphaReference: 0 } ||
+            basePass.Stages is not [
+                { KnownMask: 1023, ColorOperation: 4, Coordinates: 0, TransformFlags: 0, Texture.Texture: { } texture },
+                { KnownMask: 1023, ColorOperation: 1 }, ..] || !occurrence.Mesh.HasTextureCoordinates)
+            return null;
+        return texture;
+    }
 
     private static bool HasVertexColorTextureModulation(SmoViewer.Scene.SmoSceneMesh occurrence)
     {
@@ -456,23 +486,21 @@ public static class SmoSceneBuilder
         return result;
     }
 
-    private static SmoExportTexture BuildExportTexture(SmoTexture source)
+    private static SmoExportTexture BuildExportTexture(SmoTexture source) =>
+        BuildExportTexture(source.ObjectIndex, source.Name, source.Width, source.Height, source.Bgra32Pixels);
+
+    internal static SmoExportTexture BuildExportTexture(int objectIndex, string name, int width, int height,
+        ReadOnlyMemory<byte> pixels)
     {
-        byte[]? opacityMask = PngEncoder.EncodeOpacityMaskBgra32(
-            source.Width, source.Height, source.Bgra32Pixels.Span);
+        byte[]? opacityMask = PngEncoder.EncodeOpacityMaskBgra32(width, height, pixels.Span);
         return new SmoExportTexture(
-            source.ObjectIndex,
-            source.Name,
-            source.Width,
-            source.Height,
-            PngEncoder.EncodeBgra32(
-                source.Width, source.Height, source.Bgra32Pixels.Span),
+            objectIndex, name, width, height,
+            PngEncoder.EncodeBgra32(width, height, pixels.Span),
             opacityMask,
             opacityMask is null
                 ? null
-                : PngEncoder.EncodeBgr24(
-                    source.Width, source.Height, source.Bgra32Pixels.Span),
-            source.Bgra32Pixels);
+                : PngEncoder.EncodeBgr24(width, height, pixels.Span),
+            pixels);
     }
 
     private static Vector4 DecodeArgb(uint argb) => new(

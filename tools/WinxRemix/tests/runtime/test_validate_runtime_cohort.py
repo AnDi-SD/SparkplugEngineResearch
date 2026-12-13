@@ -97,9 +97,9 @@ class RuntimeCohortTests(unittest.TestCase):
     def add_json(self, ident, role, relative, value):
         self.add(ident, role, relative, (json.dumps(value) + "\n").encode())
 
-    def run_validation(self):
+    def run_validation(self, launch=None):
         self.path.write_text(json.dumps(self.data), encoding="utf-8")
-        return cohort.validate(self.path, self.root)
+        return cohort.validate(self.path, self.root, launch)
 
     def reject(self, text):
         with self.assertRaisesRegex(cohort.CohortError, text):
@@ -110,6 +110,25 @@ class RuntimeCohortTests(unittest.TestCase):
         self.assertEqual(result["status"], "COHORT_BYTES_AND_CONTRACT_MATCH")
         self.assertEqual(result["quotedSourceFiles"], 2)
         self.assertEqual(result["apiVersion"], [0, 6, 4])
+
+    def test_launch_binding_rejects_different_launch_inputs(self):
+        self.add("ini", "config", "winx.ini", b"fixture ini\n")
+        self.add("user", "config", "user.conf", b"fixture user\n")
+        self.add("start", "source", "Start-Probe.ps1", b"# fixture\n")
+        self.add("restore", "source", "scripts/runtime/Restore-LiveConfig.ps1", b"# fixture\n")
+        launch = {"game": self.root / "game.exe", "driver": self.root / "driver.ps1", "backend": "system"}
+        self.assertEqual(self.run_validation(launch)["launchBinding"]["game"], str(launch["game"]))
+
+        another_game = self.root / "another.exe"
+        another_game.write_bytes(launch["game"].read_bytes())
+        with self.assertRaisesRegex(cohort.CohortError, "Launch game path differs"):
+            self.run_validation({**launch, "game": another_game})
+        with self.assertRaisesRegex(cohort.CohortError, "Launch backend differs"):
+            self.run_validation({**launch, "backend": "remix"})
+
+        self.data["files"].remove(self.row("ini"))
+        with self.assertRaisesRegex(cohort.CohortError, "Launch config is absent"):
+            self.run_validation(launch)
 
     def test_immutable_inputs_and_no_outputs(self):
         before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}

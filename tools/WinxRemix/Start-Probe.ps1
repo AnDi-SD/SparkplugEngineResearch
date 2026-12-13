@@ -8,6 +8,7 @@ param(
     [switch]$ImmediateTextureUpload,
     [switch]$TextureReadback,
     [switch]$ResubmitTextures,
+    [switch]$NativeMipWriteLock,
     [switch]$OrthographicUi,
     [switch]$FitWindow,
     [switch]$ViewportScale,
@@ -56,6 +57,9 @@ param(
     [hashtable]$ConfigOverride = @{}
 )
 $ErrorActionPreference = 'Stop'
+if ($NativeMipWriteLock -and ($Backend -ne 'remix' -or -not $Raytracing -or $ResubmitTextures)) {
+    throw 'NativeMipWriteLock requires RTX mode with ResubmitTextures disabled'
+}
 if ($SkinSubmit) {
     if ($Backend -ne 'remix' -or -not $Raytracing) { throw 'SkinSubmit requires the RTX backend with the skinning bridge and renderer extensions' }
     $SkinDrawAudit=$true; $NativeCameraSubmit=$true; $NativeLightSubmit=$true; $MaterialChannels=$true
@@ -114,6 +118,10 @@ if (Get-Process WinxClub,WinxClubDebug,NvRemixBridge -ErrorAction SilentlyContin
 $executable = Join-Path $game $(if ($DebugMenu) { 'WinxClubDebug.exe' } else { 'WinxClub.exe' })
 if ($DebugMenu -and (Get-FileHash -LiteralPath $executable).Hash -ne 'C27EA9DB4228781A12A90AE808807D4AF1397A7E40DD8F5FFF28F3C87CC62CDB') {
     throw 'The existing debug executable differs from the documented F1-menu build'
+}
+if ($NativeMipWriteLock -and -not $DebugMenu -and
+    (Get-FileHash -LiteralPath $executable).Hash -ne '3F022480BF55045DA4BF692E4BC8862ED38FC024E8A964A558FBDFDF646DFC4F') {
+    throw 'NativeMipWriteLock requires the verified Winx PC 1.03 retail executable'
 }
 $run = Join-Path $root "local-data/rtx-remix/runs/$Name"
 if (Test-Path -LiteralPath $run) { throw 'Choose a fresh run name to preserve evidence' }
@@ -226,6 +234,7 @@ $values = @{
     WINX_REMIX_EXPLICIT_MIPS=$(if ($ExplicitMipLevels) { '1' } else { '0' })
     WINX_REMIX_TEXTURE_READBACK=$(if ($TextureReadback) { '1' } else { '0' })
     WINX_REMIX_RESUBMIT_TEXTURES=$(if ($ResubmitTextures) { '1' } else { '0' })
+    WINX_REMIX_NATIVE_MIP_WRITE_LOCK=$(if ($NativeMipWriteLock) { '1' } else { '0' })
     WINX_REMIX_ORTHOGRAPHIC_UI=$(if ($OrthographicUi) { '1' } else { '0' })
     WINX_REMIX_FIT_WINDOW=$(if ($FitWindow) { '1' } else { '0' })
     WINX_REMIX_VIEWPORT_SCALE=$(if ($ViewportScale) { '1' } else { '0' })

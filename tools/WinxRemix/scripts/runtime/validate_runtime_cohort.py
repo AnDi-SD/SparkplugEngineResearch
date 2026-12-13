@@ -113,12 +113,50 @@ def pe_machine(path, expected):
             MACHINES[expected], f"PE architecture mismatch ({expected}): {path}")
 
 
-def validate(manifest, root):
+def bind_launch(root, launch, backend, files, roles, paths):
+    executable, driver = (locate(root, str(launch[field])) for field in ("game", "driver"))
+    require(launch["backend"] == backend, "Launch backend differs from manifest")
+    require(inside(executable, root) and inside(driver, root), "Launch paths escape workspace")
+    directory = executable.parent
+    expected = {
+        "game": executable,
+        "launchDriver": driver,
+        "adapter": directory / "d3d9.dll",
+        "d3d8to9": directory / "d3d8to9.dll",
+    }
+    if backend == "remix":
+        expected.update(client=directory / "d3d9.remix-original.dll",
+                        server=directory / ".trex/NvRemixBridge.exe",
+                        renderer=directory / ".trex/d3d9.dll")
+    for role, path in expected.items():
+        require(key(files[roles[role][0]]["resolved"]) == key(path.resolve()),
+                f"Launch {role} path differs from manifest: {path}")
+    configs = [directory / name for name in ("rtx.conf", "winx.ini", "user.conf")]
+    optional_configs = [directory / "config.ini"]
+    if backend == "remix":
+        optional_configs.append(directory / ".trex/bridge.conf")
+    configs.extend(path for path in optional_configs if path.exists())
+    if launch.get("surface_roles"):
+        configs.append(driver.parent / "config/surface-roles/mod.usda")
+    scripts = [driver.with_name("Start-Probe.ps1")]
+    if backend == "remix":
+        scripts.append(driver.parent / "scripts/runtime/Restore-LiveConfig.ps1")
+    for role, inputs in (("config", configs), ("source", scripts)):
+        for path in inputs:
+            ident = paths.get(key(path.resolve()))
+            require(ident and files[ident]["role"] == role,
+                    f"Launch {role} is absent from manifest: {path}")
+    return {"game": str(executable), "driver": str(driver)}
+
+
+def validate(manifest, root, launch=None):
     """Validate declared inputs against current bytes; raise on the first mismatch."""
     root = Path(root).resolve(strict=True)
     manifest = locate(root, str(manifest))
     require(inside(manifest, root), "Manifest must be inside workspace")
-    data = load_json(manifest)
+    manifest_body = read_limited(manifest)
+    data = json.loads(manifest_body.decode("utf-8-sig"), object_pairs_hook=pairs)
+    require(isinstance(data, dict), f"JSON object required: {manifest}")
     require(data.get("schema") == 1 and type(data.get("schema")) is int, "Unsupported cohort schema")
     require(isinstance(data.get("name"), str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", data["name"]), "Invalid cohort name")
     backend = data.get("backend")
@@ -169,6 +207,7 @@ def validate(manifest, root):
                 "System cohort must not silently include a Remix runtime")
     for role, machine in binary_roles.items():
         require(one(role).get("machine") == machine, f"Explicit {machine} required for {role}")
+    binding = bind_launch(root, launch, backend, files, roles, paths) if launch else None
 
     build = data.get("build", {})
     require(isinstance(build, dict), "Build object required")
@@ -287,20 +326,32 @@ def validate(manifest, root):
                             for p in roles["patch"]), "Patch manifest byte hash omitted")
         require(set(provenance.get("patchFiles", [])) == set(roles["patch"]), "Patch bytes inventory mismatch")
 
-    return {"schema": 1, "status": "COHORT_BYTES_AND_CONTRACT_MATCH", "name": data["name"], "backend": backend,
-            "manifestSha256": hashlib.sha256(read_limited(manifest)).hexdigest(), "verifiedFiles": len(files),
+    result = {"schema": 1, "status": "COHORT_BYTES_AND_CONTRACT_MATCH", "name": data["name"], "backend": backend,
+            "manifestSha256": hashlib.sha256(manifest_body).hexdigest(), "verifiedFiles": len(files),
             "verifiedBytes": total, "quotedSourceFiles": len(seen), "recordedCompilerIncludes": includes,
             "remixRevision": pin, "apiVersion": version,
             "qualification": "Sequential read-only input validation; not an atomic snapshot, executed compatibility, compiler execution proof or complete SDK build closure. Revalidate immediately before launch."}
+    if binding:
+        result["launchBinding"] = binding
+    return result
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[4])
+    parser.add_argument("--launch-game", type=Path)
+    parser.add_argument("--launch-driver", type=Path)
+    parser.add_argument("--launch-backend", choices=("system", "remix"))
+    parser.add_argument("--launch-surface-roles", action="store_true")
     args = parser.parse_args(argv)
     try:
-        result = validate(args.manifest, args.root)
+        requested = (args.launch_game, args.launch_driver, args.launch_backend)
+        require((not any(requested) and not args.launch_surface_roles) or all(requested),
+                "Launch binding needs game, driver and backend")
+        launch = {"game": args.launch_game, "driver": args.launch_driver, "backend": args.launch_backend,
+                  "surface_roles": args.launch_surface_roles} if all(requested) else None
+        result = validate(args.manifest, args.root, launch)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         print(json.dumps({"schema": 1, "status": "REJECTED", "reason": str(error)}, ensure_ascii=False))
         return 1

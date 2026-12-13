@@ -11,8 +11,24 @@ public static class GlbExporter
     {
         ArgumentNullException.ThrowIfNull(scene);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
-        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outputPath))!);
+        string fullPath = Path.GetFullPath(outputPath);
+        string directory = Path.GetDirectoryName(fullPath)!;
+        Directory.CreateDirectory(directory);
+        string stagedPath = Path.Combine(directory, $".smo-export-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            Write(scene, stagedPath);
+            File.Move(stagedPath, fullPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(stagedPath))
+                File.Delete(stagedPath);
+        }
+    }
 
+    private static void Write(SmoExportScene scene, string outputPath)
+    {
         bool includeMeshes = Includes(scene, SmoExportResourceTypes.Meshes);
         bool includeSkeleton = Includes(scene, SmoExportResourceTypes.Skeleton);
         bool includeMaterials = includeMeshes &&
@@ -225,6 +241,47 @@ public static class GlbExporter
             return existing;
         }
 
+        var materialIndices = new Dictionary<(Vector4 Color, int? Texture, int? Effect, bool Blend), int>();
+        int? GetMaterialIndex(SmoExportMesh mesh)
+        {
+            if (!includeMaterials)
+                return null;
+
+            int? textureIndex = includeTextures
+                ? AddTexture(mesh.Texture, opaqueRgb: !mesh.UsesAlphaBlend) : null;
+            int? effectTextureIndex = includeTextures
+                ? AddTexture(mesh.EffectTexture, opaqueRgb: true) : null;
+            var key = (mesh.MaterialColor, textureIndex, effectTextureIndex, mesh.UsesAlphaBlend);
+            if (materialIndices.TryGetValue(key, out int index))
+                return index;
+
+            var pbr = new Dictionary<string, object>
+            {
+                ["baseColorFactor"] = ToArray(mesh.MaterialColor),
+                ["metallicFactor"] = 0f,
+                ["roughnessFactor"] = 1f
+            };
+            if (textureIndex.HasValue)
+                pbr["baseColorTexture"] = new { index = textureIndex.Value };
+            var material = new Dictionary<string, object>
+            {
+                ["name"] = CleanName(mesh.Name, $"material_{mesh.ObjectIndex}"),
+                ["pbrMetallicRoughness"] = pbr,
+                ["doubleSided"] = true
+            };
+            if (mesh.UsesAlphaBlend)
+                material["alphaMode"] = "BLEND";
+            if (effectTextureIndex.HasValue)
+            {
+                material["emissiveTexture"] = new { index = effectTextureIndex.Value, texCoord = 1 };
+                material["emissiveFactor"] = new[] { 1f, 1f, 1f };
+            }
+            index = materials.Count;
+            materials.Add(material);
+            materialIndices.Add(key, index);
+            return index;
+        }
+
         bool bakeInstances = scene.SceneMode ==
             SmoExportSceneMode.LevelWithBakedObjects;
         (SmoExportMesh Mesh, int? PlacementOrdinal)[] meshUnits = bakeInstances
@@ -244,6 +301,8 @@ public static class GlbExporter
         // Material variants share physical geometry accessors. Explicit baked
         // mode keeps independently writable buffers for each requested copy.
         var geometryAccessors = new Dictionary<Array, int>(ReferenceEqualityComparer.Instance);
+        var rigidMeshes = new Dictionary<(int Object, int? Material, Vector3[] Positions,
+            Vector3[] Normals, Vector2[] Uv0, Vector2[] Uv1, Vector4[] Colors, uint[] Indices), int>();
         int GeometryAccessor(Array values, Func<int> create)
         {
             if (bakeInstances) return create();
@@ -253,6 +312,15 @@ public static class GlbExporter
         }
         foreach ((SmoExportMesh mesh, int? placementOrdinal) in meshUnits)
         {
+            int? materialIndex = GetMaterialIndex(mesh);
+            var rigidKey = (mesh.ObjectIndex, materialIndex, mesh.Positions, mesh.Normals,
+                mesh.TextureCoordinates0, mesh.TextureCoordinates1, mesh.Colors, mesh.TriangleIndices);
+            bool shareRigidMesh = !bakeInstances && mesh.SkinObjectIndex is null;
+            if (shareRigidMesh && rigidMeshes.TryGetValue(rigidKey, out int existingMesh))
+            {
+                gltfMeshIndices.Add(mesh.VariantKey, existingMesh);
+                continue;
+            }
             int positionAccessor = GeometryAccessor(mesh.Positions, () => AddVector3Accessor(
                 binary, views, accessors, mesh.Positions, includeBounds: true, target: 34962));
             var attributes = new Dictionary<string, int> { ["POSITION"] = positionAccessor };
@@ -306,43 +374,8 @@ public static class GlbExporter
                 ["indices"] = indexAccessor,
                 ["mode"] = 4
             };
-            if (includeMaterials)
-            {
-                int? textureIndex = includeTextures
-                    ? AddTexture(mesh.Texture, opaqueRgb: !mesh.UsesAlphaBlend)
-                    : null;
-                int? effectTextureIndex = includeTextures
-                    ? AddTexture(mesh.EffectTexture, opaqueRgb: true)
-                    : null;
-                int materialIndex = materials.Count;
-                var pbr = new Dictionary<string, object>
-                {
-                    ["baseColorFactor"] = ToArray(mesh.MaterialColor),
-                    ["metallicFactor"] = 0f,
-                    ["roughnessFactor"] = 1f
-                };
-                if (textureIndex.HasValue)
-                    pbr["baseColorTexture"] = new { index = textureIndex.Value };
-                var gltfMaterial = new Dictionary<string, object>
-                {
-                    ["name"] = CleanName(mesh.Name, $"material_{mesh.ObjectIndex}"),
-                    ["pbrMetallicRoughness"] = pbr,
-                    ["doubleSided"] = true
-                };
-                if (mesh.UsesAlphaBlend)
-                    gltfMaterial["alphaMode"] = "BLEND";
-                if (effectTextureIndex.HasValue)
-                {
-                    gltfMaterial["emissiveTexture"] = new
-                    {
-                        index = effectTextureIndex.Value,
-                        texCoord = 1
-                    };
-                    gltfMaterial["emissiveFactor"] = new[] { 1f, 1f, 1f };
-                }
-                materials.Add(gltfMaterial);
-                primitive["material"] = materialIndex;
-            }
+            if (materialIndex.HasValue)
+                primitive["material"] = materialIndex.Value;
             gltfMeshes.Add(new
             {
                 name = CleanName(
@@ -365,6 +398,8 @@ public static class GlbExporter
                     sparkplugRuntimeStride = mesh.RuntimeStride
                 }
             });
+            if (shareRigidMesh)
+                rigidMeshes.Add(rigidKey, gltfMeshes.Count - 1);
             if (placementOrdinal is int bakedPlacementOrdinal)
             {
                 if (!bakedGltfMeshIndices.TryAdd(
@@ -409,6 +444,7 @@ public static class GlbExporter
                 {
                     sparkplugObjectIndex = placement.SceneObjectIndex,
                     sparkplugMeshObjectIndex = placement.MeshObjectIndex,
+                    sparkplugRenderableObjectIndex = mesh.RenderableObjectIndex,
                     sparkplugSharedInstance = placement.IsSharedInstance,
                     sparkplugStaticObjectIndex = placement.StaticObjectIndex,
                     sparkplugMaterialObjectIndex = placement.MaterialObjectIndex,

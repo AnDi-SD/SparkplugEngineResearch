@@ -127,7 +127,7 @@ public static class NativeFbxBridge
         }
     }
 
-    private static string? ResolveCandidate(string? value)
+    public static string? ResolveCandidate(string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;
         try

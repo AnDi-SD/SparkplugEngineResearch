@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "baseRevision": "0a6cd5b1ee814ec390c358e0c9c32ece8895ddc0",
+  "bridgeVersion": "remix-1.6.1-winx-camera-v1+0a6cd5b1",
+  "patchSha256": "1DC0EF02254FBFDDB5619D2AFA3158259BE0B0FAC066A563C557E3306ECAFC66",
+  "cameraCommandId": 372,
+  "wire": {
+    "bytes": 140,
+    "fields": "uint32 byteSize, uint32 sType, uint32 cameraType, view32bits[16], projection32bits[16]",
+    "pNext": "No extensions; client rejects non-null and decoder reconstructs null",
+    "validation": "Exact outer/inner size, camera sType, known type, finite float32; output untouched on rejection"
+  },
+  "patchedFiles": [
+    {
+      "path": "bridge/meson.build",
+      "lfSha256": "7280FEEBC3152DA9C88B5BE42F87107EE4AADC263B98D09DA8E280F77FDDFB79"
+    },
+    {
+      "path": "bridge/src/client/remix_api.cpp",
+      "lfSha256": "3C92854446EA7BEC2C0412980C5AB6F3B877CA5FBA489A12495964AEE0AE7D90"
+    },
+    {
+      "path": "bridge/src/meson.build",
+      "lfSha256": "F73819CFFD40BD2746C9253F63572538DFCD58A9156A2B1BA6AE52680C3A3BFB"
+    },
+    {
+      "path": "bridge/src/server/main.cpp",
+      "lfSha256": "C2943BBDE3B5F1D7FD437AAAAC4937D6EAD6C8A25DA35F3125937979431CDB05"
+    },
+    {
+      "path": "bridge/src/util/util_commands.h",
+      "lfSha256": "99C5D2E4C002DF0C697BF6C23E2462995064EF35C10E7029D8CFD898B4793643"
+    },
+    {
+      "path": "bridge/src/util/util_remixapi.cpp",
+      "lfSha256": "2055ECBE8E97070321B777DC6D80A1D32C449B17E14811F6D6ACF7B31C3FEBD9"
+    },
+    {
+      "path": "bridge/src/util/util_remixapi.h",
+      "lfSha256": "C96687A12CC9B0539D87ED2CA87718AB9A1ABD0414A218D8A46114C8C127D67B"
+    },
+    {
+      "path": "bridge/test/rtx/unit/meson.build",
+      "lfSha256": "2B6DBE3BDC5BF0FFE7C100BFE707CCF2C7F3E123C889C21B4DE027CFE7E01249"
+    },
+    {
+      "path": "bridge/test/rtx/unit/test_remix_api_camera.cpp",
+      "lfSha256": "9B480E513C522C6C0BE674C7EDBD788645BC7E02604397C26628C14939FC491E"
+    }
+  ]
+}

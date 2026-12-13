@@ -5,6 +5,10 @@ using SmoExporter.Core;
 using SmoViewer.Core;
 
 int checks = 0;
+if (args is ["--pmx-format", string pmxOutput])
+    return PmxFormatRegression.Run(pmxOutput);
+if (args is ["--texture-color-bake"])
+    return TextureColorBakeRegression.Run();
 if (args is ["--glb-skin-weights", string weightSmo, string weightOutput])
     return SkinWeightExportRegression.Run(weightSmo, weightOutput);
 if (args is ["--fbx-skin-weights", string fbxWeightSmo, string fbxWeightOutput, string fbxBridge])
@@ -116,23 +120,30 @@ try
     using JsonDocument json = JsonDocument.Parse(bytes.AsMemory(20, jsonLength));
     JsonElement gltf = json.RootElement;
     Check(gltf.GetProperty("asset").GetProperty("version").GetString() == "2.0", "glTF version");
-    Check(gltf.GetProperty("meshes").GetArrayLength() == scene.Meshes.Count, "mesh count");
+    JsonElement gltfNodes = gltf.GetProperty("nodes");
+    JsonElement[] meshNodes = gltfNodes.EnumerateArray().Where(node => node.TryGetProperty("mesh", out _)).ToArray();
+    Check(meshNodes.Length == scene.MeshPlacements.Count, "GLB has one node per mesh placement");
+    var gltfMeshByVariant = new Dictionary<SmoExportMeshKey, int>();
+    for (int i = 0; i < meshNodes.Length; i++)
+        gltfMeshByVariant[scene.MeshPlacements[i].EffectiveMeshKey] = meshNodes[i].GetProperty("mesh").GetInt32();
     JsonElement gltfMaterials = gltf.GetProperty("materials");
-    for (int meshIndex = 0; meshIndex < scene.Meshes.Count; meshIndex++)
+    JsonElement MaterialFor(SmoExportMesh mesh) => gltfMaterials[gltf.GetProperty("meshes")[gltfMeshByVariant[mesh.VariantKey]]
+        .GetProperty("primitives")[0].GetProperty("material").GetInt32()];
+    foreach (SmoExportMesh mesh in scene.Meshes)
     {
-        SmoExportMesh mesh = scene.Meshes[meshIndex];
+        JsonElement material = MaterialFor(mesh);
         bool hasExplicitAlpha = mesh.MaterialColor.W < 1f ||
                                 mesh.Colors.Any(color => color.W < 1f);
         if (hasExplicitAlpha)
         {
-            Check(gltfMaterials[meshIndex].TryGetProperty(
+            Check(material.TryGetProperty(
                       "alphaMode", out JsonElement alphaMode) &&
                   alphaMode.GetString() == "BLEND",
                 $"mesh [{mesh.ObjectIndex}] explicit alpha has GLB BLEND mode");
         }
         if (mesh.Texture is not null)
         {
-            JsonElement pbr = gltfMaterials[meshIndex]
+            JsonElement pbr = material
                 .GetProperty("pbrMetallicRoughness");
             int textureIndex = pbr.GetProperty("baseColorTexture")
                 .GetProperty("index").GetInt32();
@@ -147,7 +158,7 @@ try
         }
         if (mesh.EffectTexture is not null)
         {
-            int textureIndex = gltfMaterials[meshIndex]
+            int textureIndex = material
                 .GetProperty("emissiveTexture").GetProperty("index").GetInt32();
             int imageIndex = gltf.GetProperty("textures")[textureIndex]
                 .GetProperty("source").GetInt32();
@@ -177,14 +188,10 @@ try
         : 0;
     Check(imageCount == expectedImageVariants.Count,
         "GLB caches only distinct RGB/RGBA texture variants");
-    JsonElement gltfNodes = gltf.GetProperty("nodes");
-    int[] gltfMeshReferences = gltfNodes.EnumerateArray()
-        .Where(node => node.TryGetProperty("mesh", out _))
+    int[] gltfMeshReferences = meshNodes
         .Select(node => node.GetProperty("mesh").GetInt32()).ToArray();
-    Check(gltfMeshReferences.Length == scene.MeshPlacements.Count,
-        "GLB has one node per mesh placement");
-    Check(gltfMeshReferences.Distinct().Count() == scene.Meshes.Count,
-        "GLB placements reuse every physical mesh definition");
+    Check(gltfMeshReferences.Distinct().Count() == gltf.GetProperty("meshes").GetArrayLength(),
+        "Every written GLB mesh is referenced by a placement");
     Check(gltfNodes.GetArrayLength() >= scene.Nodes.Count + scene.MeshPlacements.Count,
         "node count includes source nodes, placements and optional palette clones");
     int?[] nodeParents = BuildNodeParents(gltfNodes, out bool validNodeHierarchy);
@@ -250,9 +257,14 @@ try
     Check(objText.Split('\n').Count(line => line.StartsWith("o ")) ==
           scene.MeshPlacements.Count, "OBJ expands every placement");
     Check(objText.Contains("\nf "), "OBJ faces");
+    string[] usedMaterials = objText.Split('\n').Where(line => line.StartsWith("usemtl ", StringComparison.Ordinal))
+        .Select(line => line["usemtl ".Length..].TrimEnd('\r')).ToArray();
+    Check(usedMaterials.Length == scene.MeshPlacements.Count, "OBJ material assignment for every placement");
+    var objMaterialByVariant = scene.MeshPlacements.Zip(usedMaterials).GroupBy(pair => pair.First.EffectiveMeshKey)
+        .ToDictionary(group => group.Key, group => group.Select(pair => pair.Second).Distinct().Single());
     foreach (SmoExportMesh mesh in scene.Meshes)
     {
-        string materialBlock = GetMaterialBlock(mtlText, mesh.ObjectIndex);
+        string materialBlock = GetNamedMaterialBlock(mtlText, objMaterialByVariant[mesh.VariantKey]);
         float vertexAlpha = mesh.Colors.Length == mesh.Positions.Length &&
                             mesh.Colors.Length > 0
             ? mesh.Colors[0].W
@@ -295,11 +307,10 @@ try
         Check(shield.Texture?.Name == "gr_01", "knutBoss shield texture");
         Check(shield.UsesAlphaBlend, "knutBoss shield alpha-blend state");
         Check(!body.UsesAlphaBlend, "knutBoss body remains opaque");
-        int shieldIndex = scene.Meshes.ToList().FindIndex(mesh => mesh.ObjectIndex == 13);
-        JsonElement shieldMaterial = json.RootElement.GetProperty("materials")[shieldIndex];
+        JsonElement shieldMaterial = MaterialFor(shield);
         Check(shieldMaterial.GetProperty("alphaMode").GetString() == "BLEND",
             "knutBoss GLB shield alphaMode");
-        string shieldMaterialBlock = GetMaterialBlock(mtlText, shield.ObjectIndex);
+        string shieldMaterialBlock = GetNamedMaterialBlock(mtlText, objMaterialByVariant[shield.VariantKey]);
         Check(shieldMaterialBlock.Contains(
                 $"map_d sample_texture_{shield.Texture!.ObjectIndex}_opacity.png"),
             "knutBoss OBJ uses the separate shield opacity map");
@@ -320,7 +331,7 @@ try
             "Knut rigid animation track is exported");
 
         int parentNode = scene.Nodes.ToList().FindIndex(node => node.ObjectIndex == 2);
-        int glassesMesh = scene.Meshes.ToList().FindIndex(mesh => mesh.ObjectIndex == 6);
+        int glassesMesh = gltfMeshByVariant[glasses.VariantKey];
         int glassesNode = FindMeshNode(gltfNodes, glassesMesh);
         Check(glassesNode >= 0, "Knut GLB glasses mesh node exists");
         Check(gltfNodes[parentNode]
@@ -349,8 +360,7 @@ try
               translucent.Texture.OpacityMaskPngBytes is null &&
               PngColorType(translucent.Texture.PngBytes) == 2,
             "Icy uses scalar material alpha with an opaque RGB texture");
-        int materialIndex = scene.Meshes.ToList().IndexOf(translucent);
-        Check(gltfMaterials[materialIndex].GetProperty("alphaMode").GetString() == "BLEND",
+        Check(MaterialFor(translucent).GetProperty("alphaMode").GetString() == "BLEND",
             "Icy half-alpha material keeps transparency in GLB");
     }
     else if (sourceName.Equals("bloomx.smo", StringComparison.OrdinalIgnoreCase))
@@ -360,14 +370,11 @@ try
             SmoExportMesh layered = scene.Meshes.Single(mesh => mesh.ObjectIndex == meshIndex);
             Check(layered.Texture?.Name == "bloom_xc",
                 $"bloomx [{meshIndex}] base texture");
-            Check(layered.EffectTexture?.Name == "sparkles0001",
-                $"bloomx [{meshIndex}] first effect frame");
-            int materialIndex = scene.Meshes.ToList()
-                .FindIndex(mesh => mesh.ObjectIndex == meshIndex);
-            Check(json.RootElement.GetProperty("materials")[materialIndex]
-                  .TryGetProperty("emissiveTexture", out JsonElement emissive) &&
-                  emissive.GetProperty("texCoord").GetInt32() == 1,
-                $"bloomx [{meshIndex}] GLB UV1 effect stage");
+            Check(layered.MaterialDraw?.Passes.Count == 3 && scene.Warnings.Any(warning =>
+                warning.StartsWith("MATERIAL_ANIMATION_NOT_EXPORTED:", StringComparison.Ordinal)),
+                $"bloomx [{meshIndex}] retains all source passes and reports the animated effect limit");
+            Check(MaterialFor(layered).GetProperty("pbrMetallicRoughness").TryGetProperty("baseColorTexture", out _),
+                $"bloomx [{meshIndex}] GLB writes the captured base pass texture");
         }
     }
 
@@ -390,10 +397,10 @@ void TestAlfea03LevelExports(
     SmoExportScene instanced = SmoSceneBuilder.Build(
         document,
         baseOptions with { SceneMode = SmoExportSceneMode.LevelWithInstances });
-    Check(instanced.Meshes.Count == 510, "Alfea03 physical mesh count");
-    Check(instanced.MeshPlacements.Count == 1267,
+    Check(instanced.Meshes.Select(mesh => mesh.ObjectIndex).Distinct().Count() == 510, "Alfea03 physical mesh count");
+    Check(instanced.MeshPlacements.Count == 1268,
         "Alfea03 assembled placement count");
-    Check(instanced.MeshPlacements.Count(item => item.IsSharedInstance) == 757,
+    Check(instanced.MeshPlacements.Count(item => item.IsSharedInstance) == 758,
         "Alfea03 shared placement count");
 
     string instancedGlb = Path.Combine(outputDirectory, "alfea03-instanced.glb");
@@ -404,9 +411,9 @@ void TestAlfea03LevelExports(
         .EnumerateArray()
         .Where(node => node.TryGetProperty("mesh", out _))
         .Select(node => node.GetProperty("mesh").GetInt32()).ToArray();
-    Check(instancedRoot.GetProperty("meshes").GetArrayLength() == 510 &&
-          instancedMeshReferences.Length == 1267 &&
-          instancedMeshReferences.Distinct().Count() == 510,
+    Check(instancedMeshReferences.Length == instanced.MeshPlacements.Count &&
+          instancedMeshReferences.Distinct().Count() == instancedRoot.GetProperty("meshes").GetArrayLength() &&
+          instancedMeshReferences.Distinct().Count() < instancedMeshReferences.Length,
         "Alfea03 GLB keeps links instead of duplicating mesh buffers");
 
     SmoExportScene levelOnly = SmoSceneBuilder.Build(
@@ -426,8 +433,8 @@ void TestAlfea03LevelExports(
     int[] bakedMeshReferences = bakedRoot.GetProperty("nodes").EnumerateArray()
         .Where(node => node.TryGetProperty("mesh", out _))
         .Select(node => node.GetProperty("mesh").GetInt32()).ToArray();
-    Check(bakedRoot.GetProperty("meshes").GetArrayLength() == 1267 &&
-          bakedMeshReferences.Distinct().Count() == 1267,
+    Check(bakedRoot.GetProperty("meshes").GetArrayLength() == baked.MeshPlacements.Count &&
+          bakedMeshReferences.Distinct().Count() == baked.MeshPlacements.Count,
         "Alfea03 baked GLB gives every placement independent geometry");
 
     int[] selected = profile.Elements.Take(2)
@@ -439,10 +446,10 @@ void TestAlfea03LevelExports(
             SceneMode = SmoExportSceneMode.SeparateMeshes,
             SelectedMeshObjectIndices = selected.ToHashSet()
         });
-    Check(selectedScene.Meshes.Count == 2,
+    Check(selectedScene.Meshes.Select(mesh => mesh.ObjectIndex).Distinct().Order().SequenceEqual(selected.Order()),
         "Alfea03 separate mode keeps selected physical meshes only");
     SmoExportScene single = SmoExportSceneSplitter.CreateSingleMeshScene(
-        selectedScene, selected[0]);
+        selectedScene, selectedScene.Meshes.First(mesh => mesh.ObjectIndex == selected[0]).VariantKey);
     Check(single.Meshes.Count == 1 && single.MeshPlacements.Count == 1 &&
           single.MeshPlacements[0].WorldMatrix == Matrix4x4.Identity,
         "separate mesh file uses one reusable local-space asset");
@@ -469,13 +476,12 @@ void TestAlfea03LevelExports(
 
     SmoExportElementInfo family = profile.Elements.First(item =>
         item.IsInstancedFamily);
-    SmoExportMesh familyMesh = geometryOnly.Meshes.Single(mesh =>
-        mesh.ObjectIndex == family.MeshObjectIndex);
+    SmoExportMesh[] familyMeshes = geometryOnly.Meshes.Where(mesh => mesh.ObjectIndex == family.MeshObjectIndex).ToArray();
     SmoExportMeshPlacement[] familyPlacements = geometryOnly.MeshPlacements
         .Where(item => item.MeshObjectIndex == family.MeshObjectIndex).ToArray();
     SmoExportScene objFamily = geometryOnly with
     {
-        Meshes = [familyMesh],
+        Meshes = familyMeshes,
         MeshPlacements = familyPlacements
     };
     string obj = Path.Combine(outputDirectory, "alfea03-family.obj");
@@ -530,13 +536,13 @@ byte EmbeddedPngColorType(
         checked(binaryDataOffset + byteOffset), byteLength));
 }
 
-string GetMaterialBlock(string mtl, int objectIndex)
+string GetNamedMaterialBlock(string mtl, string name)
 {
     string normalized = mtl.Replace("\r", string.Empty, StringComparison.Ordinal);
-    string marker = $"newmtl material_{objectIndex}\n";
+    string marker = $"newmtl {name}\n";
     int start = normalized.IndexOf(marker, StringComparison.Ordinal);
     if (start < 0)
-        throw new InvalidOperationException($"Missing OBJ material for [{objectIndex}].");
+        throw new InvalidOperationException($"Missing OBJ material {name}.");
     int end = normalized.IndexOf("\nnewmtl ", start + marker.Length,
         StringComparison.Ordinal);
     return end >= 0 ? normalized[start..end] : normalized[start..];

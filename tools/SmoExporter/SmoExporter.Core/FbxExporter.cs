@@ -49,6 +49,13 @@ public static class FbxExporter
     public static string? FindNativeBridgeExecutable(string? preferredPath = null) =>
         NativeFbxBridge.ResolveExecutable(preferredPath);
 
+    internal static void ValidateCompatibility(SmoExportScene scene, string? bridgePath)
+    {
+        if (FindNativeBridgeExecutable(bridgePath) is null)
+            throw new InvalidOperationException("SmoFbxBridge.exe was not found. Check the SmoExporter installation.");
+        ValidateAlphaCompatibility(scene);
+    }
+
     public static IReadOnlyList<string> GetConversionNotes(SmoExportScene scene)
     {
         ArgumentNullException.ThrowIfNull(scene);

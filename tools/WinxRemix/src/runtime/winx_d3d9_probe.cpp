@@ -14,6 +14,10 @@
 #include <string>
 #include <sstream>
 #include <vector>
+#if defined(_M_IX86)
+#include <intrin.h>
+#endif
+#include "../textures/winx_native_mip_write_lock.h"
 #define REMIX_ALLOW_X86
 #include <remix/remix_c.h>
 
@@ -32,6 +36,10 @@ static bool textureReadback;
 static std::set<IDirect3DBaseTexture9*> readTextures;
 static bool resubmitTextures;
 static std::set<IDirect3DBaseTexture9*> submittedTextures;
+static native_mip_write_lock::Site nativeMipWriteLock;
+#if defined(_M_IX86)
+static unsigned nativeMipWriteLockRecords;
+#endif
 static bool orthographicUi;
 static bool menuBackground;
 static bool skyLayers;
@@ -129,6 +137,18 @@ static void Initialize() {
       wcscmp(mode, L"system") == 0 ? "system" : "remix", backend ? "true" : "false", GetCurrentProcessId());
     fflush(logFile);
   }
+#if defined(_M_IX86)
+  wchar_t nativeMipWriteOption[2]{};
+  if(GetEnvironmentVariableW(L"WINX_REMIX_NATIVE_MIP_WRITE_LOCK",nativeMipWriteOption,2)==1 &&
+     nativeMipWriteOption[0]==L'1') {
+    const bool enabled=backend&&wcscmp(mode,L"remix")==0&&!resubmitTextures&&
+      nativeMipWriteLock.Bind(GetModuleHandleW(nullptr),selfModule);
+    if(logFile) {
+      fprintf(logFile,"{\"event\":\"native_mip_write_lock_init\",\"enabled\":%s}\n",enabled?"true":"false");
+      fflush(logFile);
+    }
+  }
+#endif
   InitializeSurfaceRoles();
   shader_semantics::Initialize();
   // Verify pristine scene-entry bytes before the optional scene observer hooks
@@ -1010,9 +1030,30 @@ static HRESULT STDMETHODCALLTYPE ChannelSurfaceContainer(IDirect3DSurface9* surf
 static HRESULT STDMETHODCALLTYPE ChannelSurfaceLock(IDirect3DSurface9* surface,D3DLOCKED_RECT* rect,const RECT* region,DWORD flags) {
   using F=HRESULT(STDMETHODCALLTYPE*)(IDirect3DSurface9*,D3DLOCKED_RECT*,const RECT*,DWORD);
   std::lock_guard<std::recursive_mutex> lock(guard);
-  const auto hr=Original<F>(surface,13)(surface,rect,region,flags);
-  native_transport_source::SurfaceLockResult(surface,flags,hr);
-  if(SUCCEEDED(hr)&&!(flags&D3DLOCK_READONLY))InvalidateOwnedSurfaceTexture(surface);
+  DWORD forwardedFlags=flags;
+#if defined(_M_IX86)
+  D3DSURFACE_DESC nativeMip{};
+  // Winx's native mip reader writes the surface rows after an erroneous READONLY lock.
+  const auto caller=reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+  if(nativeMipWriteLock.Matches(caller,rect,region,flags)&&
+     SUCCEEDED(surface->GetDesc(&nativeMip))&&native_mip_write_lock::IsNativeMip(nativeMip)) {
+    forwardedFlags=0;
+  }
+#endif
+  const auto hr=Original<F>(surface,13)(surface,rect,region,forwardedFlags);
+  native_transport_source::SurfaceLockResult(surface,forwardedFlags,hr);
+  if(SUCCEEDED(hr)&&!(forwardedFlags&D3DLOCK_READONLY)&&
+     (materialChannelsEnabled||native_transport_source::enabled)) {
+    InvalidateOwnedSurfaceTexture(surface);
+  }
+#if defined(_M_IX86)
+  if(logFile&&forwardedFlags!=flags&&nativeMipWriteLockRecords<2048) {
+    ++nativeMipWriteLockRecords;
+    fprintf(logFile,"{\"event\":\"native_mip_write_lock\",\"frame\":%u,\"width\":%u,\"height\":%u,"
+      "\"format\":%u,\"flags\":%lu,\"forwardedFlags\":%lu,\"hr\":%ld}\n",
+      frameId,nativeMip.Width,nativeMip.Height,unsigned(nativeMip.Format),flags,forwardedFlags,hr);
+  }
+#endif
   return hr;
 }
 static HRESULT STDMETHODCALLTYPE ChannelSurfaceUnlock(IDirect3DSurface9* surface) {
@@ -1119,6 +1160,8 @@ static HRESULT STDMETHODCALLTYPE CreateTexture(IDirect3DDevice9* d,UINT width,UI
       Patch(*result,2,reinterpret_cast<void*>(ChannelTextureRelease));
       Patch(*result,18,reinterpret_cast<void*>(ChannelTextureSurface));
       Patch(*result,19,reinterpret_cast<void*>(ChannelTextureLock));
+    } else if(nativeMipWriteLock.Enabled()&&!shared&&native_mip_write_lock::IsNativeTexture(usage,format,pool)) {
+      Patch(*result,18,reinterpret_cast<void*>(ChannelTextureSurface));
     }
     if(native_transport_source::enabled) {
       native_transport_source::ForgetTexture(*result);

@@ -54,7 +54,7 @@ internal static class ExportOccurrenceRegression
             Check(seen.Add(key), "GLB occurrence metadata is unique");
             var expectedMesh = variants[new(expected[key].Mesh.ObjectIndex, expected[key].RenderableObjectIndex)];
             var gltfMesh = gltfMeshes[node.GetProperty("mesh").GetInt32()];
-            Check(gltfMesh.GetProperty("extras").GetProperty("sparkplugRenderableObjectIndex").GetInt32() == expectedMesh.RenderableObjectIndex, "GLB node selects its own material variant");
+            Check(extras.GetProperty("sparkplugRenderableObjectIndex").GetInt32() == expectedMesh.RenderableObjectIndex, "GLB placement preserves renderable provenance even when mesh data is shared");
             var primitive = gltfMesh.GetProperty("primitives")[0];
             var factor = gltfMaterials[primitive.GetProperty("material").GetInt32()].GetProperty("pbrMetallicRoughness").GetProperty("baseColorFactor").EnumerateArray().Select(value => value.GetSingle()).ToArray();
             Check(factor.SequenceEqual(new[] { expectedMesh.MaterialColor.X,expectedMesh.MaterialColor.Y,expectedMesh.MaterialColor.Z,expectedMesh.MaterialColor.W }), "GLB retains each target material factor");

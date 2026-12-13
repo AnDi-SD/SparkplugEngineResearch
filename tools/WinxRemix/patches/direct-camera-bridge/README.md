@@ -2,6 +2,38 @@
 
 Собственный транспорт камеры между x86 client и x64 server Remix. Параметры сборки и patch hashes находятся в [manifest.json](manifest.json); журнал испытаний хранится отдельно.
 
+## NVIDIA RTX Remix 1.6.1
+
+[camera-1.6.1-v1.patch](camera-1.6.1-v1.patch) применяется к base
+`0a6cd5b1ee814ec390c358e0c9c32ece8895ddc0`. Точный набор изменённых
+файлов и SHA-256 указан в [manifest-1.6.1.json](manifest-1.6.1.json).
+Номер `371` в этой версии уже принадлежит `IDirect3DQuery9_GetData`.
+Патч добавляет `RemixApi_SetupCamera` под номером `372`. Другие команды
+сохраняют свои номера. Тесты x86 и x64 проверяют эти значения при компиляции.
+
+Пара использует версию `remix-1.6.1-winx-camera-v1+0a6cd5b1`.
+Сервер проверяет версию client перед подключением канала. Размер пакета
+камеры, поля и обязательный ответ по UID совпадают с описанным ниже
+контрактом 1.5.2. Пара рассчитана на штатный x64 renderer 1.6.1.
+Игровая и GPU-приёмка выполняются отдельно.
+
+Из корня репозитория с подготовленным исходным checkout 1.6.1
+`local-data/rtx-remix/upstream/dxvk-remix-audit-1.6.1`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/WinxRemix/scripts/patches/direct-camera-bridge/Prepare-Bridge.ps1 -Release 1.6.1 -InitializeDetours
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/WinxRemix/scripts/patches/direct-camera-bridge/Build-Bridge.ps1 -Release 1.6.1 -Platform x86
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/WinxRemix/scripts/patches/direct-camera-bridge/Build-Bridge.ps1 -Release 1.6.1 -Platform x64
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/WinxRemix/tests/patches/direct-camera-bridge/Test-Camera.ps1 -Release 1.6.1
+```
+
+Сборка использует MSVC, Windows SDK, Python, локальные Meson/Ninja из
+`local-data/rtx-remix/direct-camera-build-tools` и закреплённый Detours.
+Оба компонента и тестовые программы лежат в отдельных x86/x64 подкаталогах
+`local-data/rtx-remix/direct-camera-bridge-1.6.1-build`. Сборочный скрипт
+отклоняет checkout с `gametargets.conf`. `-WorkDirectory` и
+`-BuildDirectory` позволяют выбрать отдельные каталоги.
+
 ## Протокол
 
 

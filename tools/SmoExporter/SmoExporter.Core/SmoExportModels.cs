@@ -30,7 +30,11 @@ public sealed record SmoExportOptions(
     IReadOnlyList<string>? AnimationPaths = null,
     SmoExportResourceTypes Resources = SmoExportResourceTypes.All,
     SmoExportSceneMode SceneMode = SmoExportSceneMode.All,
-    IReadOnlySet<int>? SelectedMeshObjectIndices = null);
+    IReadOnlySet<int>? SelectedMeshObjectIndices = null)
+{
+    public bool BakeVertexColors { get; init; }
+    public int? BakedTextureSize { get; init; }
+}
 
 public sealed record SmoExportTexture(
     int ObjectIndex,
@@ -74,6 +78,7 @@ public sealed record SmoExportMesh(
 {
     public int? RenderableObjectIndex { get; init; }
     public SmoLoadedMaterial? LoadedMaterial { get; init; }
+    public SmoMaterialDraw? MaterialDraw { get; init; }
     public SmoExportMeshKey VariantKey => new(ObjectIndex, RenderableObjectIndex);
 }
 

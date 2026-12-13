@@ -10,21 +10,11 @@ public static class ObjExporter
     {
         ArgumentNullException.ThrowIfNull(scene);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
-        if (!Includes(scene, SmoExportResourceTypes.Meshes) || scene.Meshes.Count == 0)
-            throw new InvalidOperationException(
-                "OBJ export requires at least one selected mesh.");
+        ValidateCompatibility(scene);
 
         bool includeMaterials = Includes(scene, SmoExportResourceTypes.Materials);
         bool includeTextures = includeMaterials &&
             Includes(scene, SmoExportResourceTypes.Textures);
-        if (includeMaterials)
-        {
-            foreach (SmoExportMesh mesh in scene.Meshes)
-            {
-                ValidateAlpha(mesh.MaterialColor.W, "material factor", mesh);
-                _ = GetUniformVertexAlpha(mesh);
-            }
-        }
         string fullPath = Path.GetFullPath(outputPath);
         string directory = Path.GetDirectoryName(fullPath)!;
         Directory.CreateDirectory(directory);
@@ -46,7 +36,7 @@ public static class ObjExporter
             obj.AppendLine($"mtllib {materialFile}");
         var writtenTextures = new Dictionary<int, string>();
         var writtenOpacityMasks = new Dictionary<int, string>();
-        var writtenMaterials = new HashSet<SmoExportMeshKey>();
+        var materialNames = new Dictionary<(Vector3 Color, float Opacity, int? Texture, bool Mask), string>();
         Dictionary<SmoExportMeshKey, SmoExportMesh> meshesByObjectIndex = scene.Meshes
             .ToDictionary(mesh => mesh.VariantKey);
         int vertexBase = 1;
@@ -65,11 +55,10 @@ public static class ObjExporter
             string name = SafeName(
                 placement.Name,
                 $"placement_{placement.SceneObjectIndex}");
-            string material = $"material_{mesh.ObjectIndex}" + (mesh.RenderableObjectIndex is int model ? $"_model_{model}" : string.Empty);
             obj.AppendLine($"o {name}");
             obj.AppendLine($"g {name}");
             if (includeMaterials)
-                obj.AppendLine($"usemtl {material}");
+                obj.AppendLine($"usemtl {GetMaterialName(mesh)}");
             bool hasUv = mesh.TextureCoordinates0.Length == mesh.Positions.Length;
             bool hasNormals = mesh.Normals.Length == mesh.Positions.Length;
             foreach (Vector3 source in mesh.Positions)
@@ -116,54 +105,68 @@ public static class ObjExporter
                 obj.AppendLine($"f {corners[0]} {corners[1]} {corners[2]}");
             }
 
-            if (includeMaterials && writtenMaterials.Add(mesh.VariantKey))
-            {
-                mtl.AppendLine($"newmtl {material}");
-                mtl.AppendLine(FormattableString.Invariant(
-                    $"Kd {mesh.MaterialColor.X:R} {mesh.MaterialColor.Y:R} {mesh.MaterialColor.Z:R}"));
-                float opacity = mesh.UsesAlphaBlend
-                    ? mesh.MaterialColor.W * GetUniformVertexAlpha(mesh)
-                    : 1f;
-                mtl.AppendLine(FormattableString.Invariant($"d {opacity:R}"));
-                mtl.AppendLine("illum 2");
-                if (includeTextures && mesh.Texture is not null)
-                {
-                    if (!writtenTextures.TryGetValue(
-                            mesh.Texture.ObjectIndex, out string? fileName))
-                    {
-                        fileName = $"{stem}_texture_{mesh.Texture.ObjectIndex}.png";
-                        File.WriteAllBytes(
-                            Path.Combine(directory, fileName),
-                            mesh.Texture.OpaqueRgbPngBytes ?? mesh.Texture.PngBytes);
-                        writtenTextures[mesh.Texture.ObjectIndex] = fileName;
-                    }
-                    mtl.AppendLine($"map_Kd {fileName}");
-                    if (mesh.UsesAlphaBlend &&
-                        mesh.Texture.OpacityMaskPngBytes is byte[] opacityMask)
-                    {
-                        if (!writtenOpacityMasks.TryGetValue(
-                                mesh.Texture.ObjectIndex, out string? opacityFileName))
-                        {
-                            opacityFileName =
-                                $"{stem}_texture_{mesh.Texture.ObjectIndex}_opacity.png";
-                            File.WriteAllBytes(
-                                Path.Combine(directory, opacityFileName), opacityMask);
-                            writtenOpacityMasks[mesh.Texture.ObjectIndex] = opacityFileName;
-                        }
-                        mtl.AppendLine($"map_d {opacityFileName}");
-                    }
-                }
-                mtl.AppendLine();
-            }
             vertexBase += mesh.Positions.Length;
             if (hasUv) uvBase += mesh.TextureCoordinates0.Length;
             if (hasNormals) normalBase += mesh.Normals.Length;
+        }
+
+        string GetMaterialName(SmoExportMesh mesh)
+        {
+            Vector3 color = new(mesh.MaterialColor.X, mesh.MaterialColor.Y, mesh.MaterialColor.Z);
+            float opacity = mesh.UsesAlphaBlend ? mesh.MaterialColor.W * GetUniformVertexAlpha(mesh) : 1f;
+            SmoExportTexture? texture = includeTextures ? mesh.Texture : null;
+            byte[]? opacityMask = mesh.UsesAlphaBlend ? texture?.OpacityMaskPngBytes : null;
+            var key = (color, opacity, texture?.ObjectIndex, opacityMask is not null);
+            if (materialNames.TryGetValue(key, out string? existingName))
+                return existingName;
+
+            string material = $"material_{mesh.ObjectIndex}" + (mesh.RenderableObjectIndex is int model ? $"_model_{model}" : string.Empty);
+            materialNames.Add(key, material);
+            mtl.AppendLine($"newmtl {material}");
+            mtl.AppendLine(FormattableString.Invariant($"Kd {color.X:R} {color.Y:R} {color.Z:R}"));
+            mtl.AppendLine(FormattableString.Invariant($"d {opacity:R}"));
+            mtl.AppendLine("illum 2");
+            if (texture is not null)
+            {
+                if (!writtenTextures.TryGetValue(texture.ObjectIndex, out string? fileName))
+                {
+                    fileName = $"{stem}_texture_{texture.ObjectIndex}.png";
+                    File.WriteAllBytes(Path.Combine(directory, fileName), texture.OpaqueRgbPngBytes ?? texture.PngBytes);
+                    writtenTextures.Add(texture.ObjectIndex, fileName);
+                }
+                mtl.AppendLine($"map_Kd {fileName}");
+                if (opacityMask is not null)
+                {
+                    if (!writtenOpacityMasks.TryGetValue(texture.ObjectIndex, out string? opacityFileName))
+                    {
+                        opacityFileName = $"{stem}_texture_{texture.ObjectIndex}_opacity.png";
+                        File.WriteAllBytes(Path.Combine(directory, opacityFileName), opacityMask);
+                        writtenOpacityMasks.Add(texture.ObjectIndex, opacityFileName);
+                    }
+                    mtl.AppendLine($"map_d {opacityFileName}");
+                }
+            }
+            mtl.AppendLine();
+            return material;
         }
 
         File.WriteAllText(fullPath, obj.ToString(), new UTF8Encoding(false));
         if (includeMaterials)
             File.WriteAllText(
                 Path.Combine(directory, materialFile), mtl.ToString(), new UTF8Encoding(false));
+    }
+
+    internal static void ValidateCompatibility(SmoExportScene scene)
+    {
+        if (!Includes(scene, SmoExportResourceTypes.Meshes) || scene.Meshes.Count == 0)
+            throw new InvalidOperationException("OBJ export requires at least one selected mesh.");
+        if (!Includes(scene, SmoExportResourceTypes.Materials))
+            return;
+        foreach (SmoExportMesh mesh in scene.Meshes)
+        {
+            ValidateAlpha(mesh.MaterialColor.W, "material factor", mesh);
+            _ = GetUniformVertexAlpha(mesh);
+        }
     }
 
     private static string SafeName(string value, string fallback)
