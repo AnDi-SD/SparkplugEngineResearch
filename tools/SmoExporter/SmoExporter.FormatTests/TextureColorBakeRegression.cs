@@ -1,5 +1,6 @@
 using System.Numerics;
 using SmoExporter.Core;
+using SmoViewer.Core;
 
 internal static class TextureColorBakeRegression
 {
@@ -57,7 +58,100 @@ internal static class TextureColorBakeRegression
             new(1, 1, new byte[] { 255, 0, 0, 128 }, true), 32);
         Check(overlay.Bgra32.AsSpan((8 * 32 + 8) * 4, 4).SequenceEqual(new byte[] { 64, 0, 191, 255 }),
             "Opaque base plus source-alpha overlay composites colors and keeps the surface opaque.");
+        CheckUniformOverlay(Check);
         Console.WriteLine($"PASS: {checks} format-independent vertex color bake checks");
         return 0;
+    }
+
+    private static void CheckUniformOverlay(Action<bool, string> check)
+    {
+        const int materialIndex = 3;
+        const int atlasSize = 32;
+        const int atlasPixel = (8 * atlasSize + 8) * 4;
+        string layerWarning = SmoSceneBuilder.LayerProjectionWarning(materialIndex);
+        var baseTexture = new SmoLoadedTexture(4, 4,
+            SmoTexture.CreateTransient("base", 1, 1, [0, 0, 255, 0], 4), null);
+        var overlayTexture = new SmoLoadedTexture(5, 5,
+            SmoTexture.CreateTransient("overlay", 1, 1, [255, 0, 0, 128], 5), null);
+        var baseLayer = new SmoLoadedMaterialLayer(0, baseTexture, null, 0, false, [], [], false, false);
+        var overlayLayer = baseLayer with { Texture = overlayTexture };
+        var renderStates = new uint[11];
+        renderStates[8] = 2; // The PC draw uses vertex diffuse.
+        var material = new SmoLoadedMaterial(3, materialIndex, renderStates, 0, [], null, 0,
+            [new(0, [baseLayer]), new(2, [overlayLayer])]);
+        var baseRaster = new SmoMaterialRasterState(KnownMask: 65535, DepthEnable: 1,
+            FillMode: 3, ShadeMode: 2, DepthWrite: 1, AlphaTest: 1, SourceBlend: 2,
+            DestinationBlend: 1, CullMode: 3, DepthFunction: 4, AlphaReference: 0,
+            AlphaFunction: 7, BlendEnable: 1, SpecularEnable: 0, LightingEnable: 0,
+            DiffuseSource: 1, AmbientSource: 0);
+        var baseStage = new SmoMaterialTextureStage(baseTexture, KnownMask: 1023, ColorOperation: 4,
+            AlphaOperation: 4, AddressU: 1, AddressV: 1, BorderColor: 0, Magnification: 2,
+            Minification: 2, MipFilter: 2, Coordinates: 0, TransformFlags: 0, UVTransform: null);
+        var disabledStage = baseStage with { Texture = null, ColorOperation = 1 };
+        var basePass = new SmoMaterialDrawPass(0, 0, baseRaster, Vector4.One, Vector4.Zero,
+            Vector4.Zero, Vector4.Zero, null, [baseStage, disabledStage]);
+        var overlayPass = basePass with
+        {
+            Ordinal = 1,
+            Raster = baseRaster with { SourceBlend = 5, DestinationBlend = 6 },
+            Stages = [baseStage with { Texture = overlayTexture, Coordinates = 1 }, disabledStage]
+        };
+        Matrix4x4 identity = Matrix4x4.Identity;
+        var mesh = new SmoExportMesh(6, 6, "uniform", 0, 0, 0, 0, 0,
+            [Vector3.Zero, Vector3.UnitX, Vector3.UnitY], [],
+            [Vector2.Zero, Vector2.UnitX, Vector2.UnitY], [Vector2.One, new(2, 1), new(1, 2)],
+            [], [], [], [0, 1, 2], null, null, Vector4.One, true, null, null, identity, identity)
+        {
+            RenderableObjectIndex = 101,
+            UniformVertexColor = new(0.5f, 1, 1, 0),
+            LoadedMaterial = material,
+            MaterialDraw = new(materialIndex, 1, [basePass, overlayPass])
+        };
+        var tinted = mesh with { RenderableObjectIndex = 102, UniformVertexColor = new(1, 1, 0.5f, 0.5f) };
+        var shared = mesh with { RenderableObjectIndex = 103 };
+        var scene = new SmoExportScene("uniform-overlay.smo", string.Empty, 1,
+            SmoExportResourceTypes.Meshes | SmoExportResourceTypes.Materials | SmoExportResourceTypes.Textures,
+            SmoExportSceneMode.All, [mesh, tinted, shared], [], [], [], [], [layerWarning]);
+
+        var baked = SmoBakedTextures.Apply(scene, atlasSize);
+        check(baked.Meshes[0].Texture is { } darkTexture &&
+            darkTexture.Bgra32Pixels.Span.Slice(atlasPixel, 4).SequenceEqual(new byte[] { 0, 0, 128, 255 }),
+            "Zero uniform vertex alpha hides the overlay and keeps the tinted base opaque.");
+        check(baked.Meshes[1].Texture is { } tintedTexture &&
+            tintedTexture.Bgra32Pixels.Span.Slice(atlasPixel, 4).SequenceEqual(new byte[] { 32, 0, 191, 255 }),
+            "Uniform RGB and alpha affect the base and overlay once with a distinct cached outcome.");
+        check(ReferenceEquals(baked.Meshes[0].Texture, baked.Meshes[2].Texture),
+            "Uniform variants with the same tint reuse the baked texture.");
+        check(baked.Meshes.All(value => value.UniformVertexColor is null && value.MaterialColor == Vector4.One &&
+            !value.UsesAlphaBlend && value.Texture?.OpacityMaskPngBytes is null),
+            "A flattened overlay clears the source tint and exports an opaque material.");
+        check(!baked.Warnings.Contains(layerWarning), "A fully baked material clears its fallback warning.");
+
+        var cutoffPass = overlayPass with { Raster = overlayPass.Raster with { AlphaReference = 32 } };
+        var unsupported = mesh with { RenderableObjectIndex = 104, MaterialDraw = new(materialIndex, 1, [basePass, cutoffPass]) };
+        var partial = SmoBakedTextures.Apply(scene with { Meshes = [mesh, unsupported] }, atlasSize);
+        check(ReferenceEquals(partial.Meshes[1], unsupported) && partial.Warnings.Contains(layerWarning),
+            "An unsupported alpha test preserves its source variant and the shared material warning.");
+        var repeated = SmoBakedTextures.Apply(baked, atlasSize);
+        check(repeated.Meshes.SequenceEqual(baked.Meshes) && repeated.Warnings.SequenceEqual(baked.Warnings),
+            "A second bake keeps the flattened variants and their existing diagnostics.");
+
+        var opaqueBases = SmoBakedTextures.ApplyOpaqueBases(scene);
+        check(opaqueBases.Meshes[0].Texture is { } baseImage &&
+            baseImage.Bgra32Pixels.Span[..4].SequenceEqual(new byte[] { 0, 0, 128, 255 }) &&
+            !opaqueBases.Meshes[0].UsesAlphaBlend && ReferenceEquals(opaqueBases.Meshes[1], tinted),
+            "Default projection bakes only the opaque base with a uniformly zero-alpha overlay.");
+        check(opaqueBases.Warnings.Contains(layerWarning) &&
+            opaqueBases.Warnings.Any(warning => warning.StartsWith("STATIC_OPAQUE_BASE_BAKED:", StringComparison.Ordinal)),
+            "Partial default projection reports the baked base and keeps the warning for the remaining overlay.");
+
+        var completed = SmoBakedTextures.Apply(opaqueBases, atlasSize);
+        check(ReferenceEquals(completed.Meshes[0], opaqueBases.Meshes[0]) &&
+            ReferenceEquals(completed.Meshes[2], opaqueBases.Meshes[2]),
+            "A full bake reuses the already flattened geometry and base textures.");
+        check(!completed.Warnings.Contains(layerWarning) && completed.Meshes[1].Texture is { } completedTint &&
+            baked.Meshes[1].Texture is { } directTint &&
+            completedTint.Bgra32Pixels.Span.SequenceEqual(directTint.Bgra32Pixels.Span),
+            "A full bake completes the remaining overlay and clears the shared material warning.");
     }
 }

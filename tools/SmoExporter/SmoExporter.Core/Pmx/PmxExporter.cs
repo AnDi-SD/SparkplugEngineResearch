@@ -13,8 +13,7 @@ public static class PmxExporter
 
         // PMX has no vertex-color stream. Prepare just this output's scene so
         // GLB and FBX can retain their original streams in a combined export.
-        var prepared = (scene.Resources & SmoExportResourceTypes.Textures) != 0 &&
-            scene.Meshes.Any(mesh => mesh.Colors.Length > 0)
+        var prepared = (scene.Resources & SmoExportResourceTypes.Textures) != 0
             ? SmoBakedTextures.Apply(scene, textureBakeSize) : scene;
         var model = new PmxModel(prepared);
         var notes = model.Notes.ToList();

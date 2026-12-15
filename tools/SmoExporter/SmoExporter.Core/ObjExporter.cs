@@ -165,7 +165,8 @@ public static class ObjExporter
         foreach (SmoExportMesh mesh in scene.Meshes)
         {
             ValidateAlpha(mesh.MaterialColor.W, "material factor", mesh);
-            _ = GetUniformVertexAlpha(mesh);
+            if (mesh.UsesAlphaBlend)
+                _ = GetUniformVertexAlpha(mesh);
         }
     }
 

@@ -107,7 +107,11 @@ public static class SmoSceneBuilder
                     Vector4 tint = converted.UniformDiffuse ?? Vector4.One;
                     color = new Vector4(tint.X, tint.Y, tint.Z, color.W);
                 }
-                bool alpha = includeMaterials && (occurrence.UsesAlphaBlend || color.W < 1f || converted.Colors.Any(value => value.W < 1f));
+                bool opaqueOverwrite = IsOpaqueOverwrite(occurrence.MaterialDraw);
+                if (opaqueOverwrite)
+                    color.W = 1f;
+                bool alpha = includeMaterials && !opaqueOverwrite &&
+                    (occurrence.UsesAlphaBlend || color.W < 1f || converted.Colors.Any(value => value.W < 1f));
                 mesh = new SmoExportMesh(source.ObjectIndex, document.Objects[source.ObjectIndex].Id,
                     source.Name, source.Marker, source.PrimitiveType, source.VertexFormat, source.Stride, source.RuntimeStride,
                     converted.Positions, converted.Normals, converted.Uv0, converted.Uv1, converted.Colors,
@@ -116,7 +120,8 @@ public static class SmoSceneBuilder
                 {
                     RenderableObjectIndex = renderableIndex,
                     LoadedMaterial = occurrence.LoadedMaterial,
-                    MaterialDraw = occurrence.MaterialDraw
+                    MaterialDraw = occurrence.MaterialDraw,
+                    UniformVertexColor = converted.UniformDiffuse
                 };
                 variants.Add(key, mesh);meshes.Add(mesh);
             }
@@ -136,7 +141,9 @@ public static class SmoSceneBuilder
         string hash = Convert.ToHexString(SHA256.HashData(document.Data.Span));
         var scene = new SmoExportScene(sourcePath, hash, document.Header.PlatformMask, resources, options.SceneMode,
             meshes, placements, nodes, skins, animations, warnings.Distinct().ToArray());
-        return options.BakeVertexColors ? SmoBakedTextures.Apply(scene, options.BakedTextureSize) : scene;
+        if (options.BakeVertexColors)
+            return SmoBakedTextures.Apply(scene, options.BakedTextureSize);
+        return includeTextures ? SmoBakedTextures.ApplyOpaqueBases(scene, options.BakedTextureSize) : scene;
     }
 
     private sealed record ExportGeometry(Vector3[] Positions, Vector3[] Normals,
@@ -146,11 +153,21 @@ public static class SmoSceneBuilder
     internal static string LayerProjectionWarning(int materialIndex) =>
         $"MATERIAL_LAYERS_NOT_PROJECTED: Material [{materialIndex}] uses multiple passes or layers. The export writes its base texture projection.";
 
+    // A single ONE/ZERO pass with no alpha rejection uses vertex alpha for neither coverage nor blending.
+    private static bool IsOpaqueOverwrite(SmoMaterialDraw? draw) =>
+        draw?.Passes is [{ Raster: { KnownMask: 65535 } raster }] &&
+        (raster.BlendEnable == 0 || raster is { SourceBlend: 2, DestinationBlend: 1 }) &&
+        AllSamplesPassAlphaTest(raster);
+
+    // D3DCMP_ALWAYS or D3DCMP_GREATEREQUAL with the lowest possible alpha reference.
+    internal static bool AllSamplesPassAlphaTest(SmoMaterialRasterState raster) =>
+        raster.AlphaTest == 0 || raster.AlphaFunction == 8 || raster is { AlphaFunction: 7, AlphaReference: 0 };
+
     private static SmoTexture? GetOpaqueBaseTexture(SmoViewer.Scene.SmoSceneMesh occurrence)
     {
         if (occurrence.MaterialDraw?.Passes is not [var basePass, _, ..] ||
             basePass.Raster is not { KnownMask: 65535, SourceBlend: 2, DestinationBlend: 1 } ||
-            basePass.Raster.AlphaTest != 0 && basePass.Raster is not { AlphaFunction: 7, AlphaReference: 0 } ||
+            !AllSamplesPassAlphaTest(basePass.Raster) ||
             basePass.Stages is not [
                 { KnownMask: 1023, ColorOperation: 4, Coordinates: 0, TransformFlags: 0, Texture.Texture: { } texture },
                 { KnownMask: 1023, ColorOperation: 1 }, ..] || !occurrence.Mesh.HasTextureCoordinates)

@@ -13,6 +13,7 @@
   "FbxPreset": "FBX — model and animation",
   "PmxPreset": "MikuMikuDance · PMX",
   "PmxHelp": "Model, original bone names, and textures. Animation clips belong to GLB and FBX.",
+  "PmxBakeStatus": "Vertex colors bake automatically",
   "PmxBakeHelp": "PMX automatically bakes supported vertex colors when textures are selected.",
   "PmxNeedsMeshes": "Select meshes to export PMX.",
   "AllFormats": "All formats",

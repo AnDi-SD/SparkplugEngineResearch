@@ -1220,9 +1220,12 @@ public partial class MainWindow : Window
     {
         if (ExportButton is null) return;
         string selectedFormat = GetSelectedFormat();
-        BakeVertexColorsCheckBox.IsEnabled = selectedFormat != "pmx" && !_busy && _sourcePath is not null &&
+        bool pmx = selectedFormat == "pmx";
+        bool hasTextures = _sourcePath is not null &&
             (GetResourcesForCurrentProfile() & SmoExportResourceTypes.Textures) != 0;
-        BakeVertexColorsCheckBox.ToolTip = L(selectedFormat == "pmx" ? "PmxBakeHelp" : "BakeHelp");
+        BakeVertexColorsCheckBox.IsEnabled = !pmx && !_busy && hasTextures;
+        BakeVertexColorsCheckBox.Visibility = pmx ? Visibility.Collapsed : Visibility.Visible;
+        PmxTextureBakeStatus.Visibility = pmx && hasTextures ? Visibility.Visible : Visibility.Collapsed;
         bool needsBlender = selectedFormat == "fbx";
         string? resourceValidationIssue = GetExportValidationIssue(selectedFormat);
         ExportButton.IsEnabled = !_busy && _sourcePath is not null &&

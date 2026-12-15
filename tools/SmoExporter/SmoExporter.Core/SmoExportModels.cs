@@ -79,6 +79,9 @@ public sealed record SmoExportMesh(
     public int? RenderableObjectIndex { get; init; }
     public SmoLoadedMaterial? LoadedMaterial { get; init; }
     public SmoMaterialDraw? MaterialDraw { get; init; }
+    /// <summary>Source COLOR_0 when the stream is uniform and omitted from Colors.</summary>
+    public Vector4? UniformVertexColor { get; init; }
+    internal bool StaticOverlayBaked { get; init; }
     public SmoExportMeshKey VariantKey => new(ObjectIndex, RenderableObjectIndex);
 }
 
