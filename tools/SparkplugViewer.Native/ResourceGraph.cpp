@@ -92,7 +92,7 @@ std::shared_ptr<spPCRenderer> CpuRenderer() {
     // no device and never enters legacy startup. Calls are serialized by C ABI.
     static auto renderer=std::make_shared<spPCRenderer>();return renderer;
 }
-ResourceGraph::ResourceGraph(const std::uint8_t* bytes,std::uint32_t count,bool captureReadTrace,bool allowLegacyTextures) {
+ResourceGraph::ResourceGraph(const std::uint8_t* bytes,std::uint32_t count,bool captureReadTrace,bool toolCompatibility) {
     if(!bytes||count<36||count>sparkplug::host::pc_texture_storage::ToolResourceGraphBytes)
         throw std::runtime_error("SMO must fit 64 MiB");
     renderer=CpuRenderer();
@@ -118,7 +118,7 @@ ResourceGraph::ResourceGraph(const std::uint8_t* bytes,std::uint32_t count,bool 
     // Actual PC startup6D1880/6D1940 registers the same TextureData wire ID
     // for DX mask6 and common mask1 (CP15). Both readers create DXTexture.
     Register<spTextureData,spDXTextureDataSerializer>(manager,6);
-    if(allowLegacyTextures){
+    if(toolCompatibility){
         if(!manager.RegisterForAnalysis(spTextureData::ClassID,std::make_shared<LegacyTextureAdapter>(legacyTextureIDs),
             spSerializerManager::PlatformCommon,1))throw std::runtime_error("Cannot register host legacy texture adapter");
     }else Register<spTextureData,spTextureDataSerializer>(manager,spSerializerManager::PlatformCommon);
@@ -136,7 +136,12 @@ ResourceGraph::ResourceGraph(const std::uint8_t* bytes,std::uint32_t count,bool 
     Register<spUVController,spUVControllerSerializer>(manager);
     Register<spAnimTexController,spAnimTexControllerSerializer>(manager);
     Register<spMaterialColorController,spMatColorControllerSerializer>(manager);
-    Register<spParticleSystem,spParticleSystemSerializer>(manager);
+    (void)spParticleSystem::StaticRTTI();
+    // The stock parser still validates every field. A preview-only CPU pool
+    // refusal must not prevent tool hosts from inspecting the rest of the map.
+    if(!manager.RegisterForAnalysis(spParticleSystem::ClassID,
+        std::make_shared<spParticleSystemSerializer>(toolCompatibility),255,1))
+        throw std::runtime_error("Cannot register ParticleSystem reader");
     Register<spPartitionNode,spPartitionNodeSerializer>(manager);
     Register<spBSPNode,spBSPNodeSerializer>(manager);
     Register<spOctreeNode,spOctreeNodeSerializer>(manager);
@@ -149,7 +154,7 @@ ResourceGraph::ResourceGraph(const std::uint8_t* bytes,std::uint32_t count,bool 
     // default font/startup is invented; explicit serialized Fonts supply layout.
     spFontManager textLayout;
     spSerializerReadContextForAnalysis context(manager,resources);
-    if(allowLegacyTextures)context.maximumToolStructuralSectionBytesForAnalysis=count;
+    if(toolCompatibility)context.maximumToolStructuralSectionBytesForAnalysis=count;
     context.fontManager=&textLayout;
     context.directOwnedClassIDsForAnalysis={spPartitionNode::ClassID,spPartitionRenderable::ClassID};
     // Host limit: pristine Alfea02 has4266 resources and reached4096 at a

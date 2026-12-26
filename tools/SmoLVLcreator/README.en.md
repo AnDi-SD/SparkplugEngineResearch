@@ -25,6 +25,6 @@ You need the full repository and the [shared build dependencies](../../CONTRIBUT
 
 The editor handles supported transform and collision layouts within SMO files. Several instances can share a model resource. Whether an individual instance is editable depends on how it refers to that resource in the scene. SPT/SPL gameplay scripts require separate work.
 
-The selection export warning count can include warnings from the entire level. Geometry export skips particle systems. Animated texture support is in development. See [known limitations](docs/guide.en.md#known-limitations).
+The selection export warning count covers the selected objects. GLB retains level-wide issues separately. Geometry export skips particle systems. Animated texture support is in development. See [known limitations](docs/guide.en.md#known-limitations).
 
 [Editor and project guide](docs/guide.en.md) · [Architecture and localization](docs/development.en.md) · [ProjectTool](SmoLVLcreator.ProjectTool/README.en.md) · [Changelog](CHANGELOG.en.md)

@@ -34,6 +34,9 @@ public sealed record SmoExportOptions(
 {
     public bool BakeVertexColors { get; init; }
     public int? BakedTextureSize { get; init; }
+    public float? MaterialTimeSeconds { get; init; }
+    public bool AnimateGlbMaterials { get; init; }
+    public bool AllowPartialAnimations { get; init; }
 }
 
 public sealed record SmoExportTexture(
@@ -82,6 +85,7 @@ public sealed record SmoExportMesh(
     /// <summary>Source COLOR_0 when the stream is uniform and omitted from Colors.</summary>
     public Vector4? UniformVertexColor { get; init; }
     internal bool StaticOverlayBaked { get; init; }
+    internal SmoGlbMaterialPlayback? GlbMaterialPlayback { get; init; }
     public SmoExportMeshKey VariantKey => new(ObjectIndex, RenderableObjectIndex);
 }
 
@@ -142,4 +146,9 @@ public sealed record SmoExportScene(
     IReadOnlyList<SmoExportNode> Nodes,
     IReadOnlyList<SmoExportSkin> Skins,
     IReadOnlyList<SmoExportAnimation> Animations,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings)
+{
+    public IReadOnlyList<SmoExportDiagnostic> Diagnostics { get; init; } = [];
+    public IReadOnlyList<SmoExportDiagnostic> LevelDiagnostics { get; init; } = [];
+    public IReadOnlyList<string> SummaryNotes { get; init; } = [];
+}

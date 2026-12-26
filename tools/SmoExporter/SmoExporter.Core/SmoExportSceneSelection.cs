@@ -91,7 +91,7 @@ public static class SmoExportSceneSelection
             (SmoExportResourceTypes.Meshes |
              SmoExportResourceTypes.Materials |
              SmoExportResourceTypes.Textures);
-        return scene with
+        return SmoExportDiagnostics.Restrict(scene with
         {
             Resources = resources,
             SceneMode = SmoExportSceneMode.LevelWithInstances,
@@ -99,8 +99,9 @@ public static class SmoExportSceneSelection
             MeshPlacements = placements,
             Nodes = [],
             Skins = [],
-            Animations = []
-        };
+            Animations = [],
+            SummaryNotes = []
+        }, placements, includeAnimations: false);
     }
 }
 

@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | SmoViewer | Просмотр объектов SMO, сцены, текстур, скелетов и SAN-анимаций | [Открыть](SmoViewer/README.md) |
 | SMOTextureTool | Извлечение PNG и замена поддерживаемых встроенных PC-текстур | [Открыть](SMOTextureTool/README.md) |
-| SmoExporter | Экспорт геометрии, материалов, skin и анимаций в GLB/FBX; статический OBJ | [Открыть](SmoExporter/README.md) |
+| SmoExporter | Экспорт моделей в GLB, FBX, OBJ и PMX, анимаций SAN — в GLB, FBX и VMD | [Открыть](SmoExporter/README.md) |
 | SmoImporter | Перенос модели и материалов в целевой SMO | [Открыть](SmoImporter/README.md) |
 | SmoLVLcreator | Редактор размещений и поддерживаемых свойств SMO-сцены | [Открыть](SmoLVLcreator/README.md) |
 | WinxHairPatcher | Настройка внешних волос Bloom в совместимом PC EXE | [Открыть](WinxHairPatcher/README.md) |

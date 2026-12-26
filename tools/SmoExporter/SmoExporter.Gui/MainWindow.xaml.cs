@@ -885,7 +885,9 @@ public partial class MainWindow : Window
                 ? _allLevelElements.Where(item => item.IsSelected)
                     .Select(item => item.MeshObjectIndex).ToArray()
                 : [];
-            string[] animations = (sceneResources & SmoExportResourceTypes.Animations) != 0
+            bool exportMotion = format == "pmx" && GetEffectiveContentKind() != SmoExportContentKind.Level &&
+                (resources & SmoExportResourceTypes.Animations) != 0;
+            string[] animations = exportMotion || (sceneResources & SmoExportResourceTypes.Animations) != 0
                 ? _animations.Where(item => item.IsSelected)
                     .Select(item => item.Path).ToArray()
                 : [];
@@ -905,13 +907,15 @@ public partial class MainWindow : Window
                 progress.Report(L("DecodeResources"));
                 SmoExportScene scene = SmoSceneBuilder.Build(
                     document, new SmoExportOptions(
-                        AnimationPaths: animations,
+                        AnimationPaths: exportMotion ? [] : animations,
                         Resources: sceneResources,
                         SceneMode: sceneMode,
                         SelectedMeshObjectIndices:
                             selectedMeshObjectIndices.ToHashSet())
                     {
-                        BakeVertexColors = bakeVertexColors
+                        BakeVertexColors = bakeVertexColors,
+                        AnimateGlbMaterials = format is "glb" or "all",
+                        AllowPartialAnimations = format == "all"
                     });
                 progress.Report(L("ScenePrepared", scene.Meshes.Count, scene.MeshPlacements.Count,
                     scene.Nodes.Count, scene.Skins.Count, scene.Animations.Count));
@@ -924,8 +928,11 @@ public partial class MainWindow : Window
                     _ => SmoExportFormat.Glb
                 };
                 var files = SmoExportFiles.Write(scene, outputDirectory, formats, fbxBridgePath,
-                    path => progress.Report(L("WritingFile", Path.GetFileName(path))));
-                var warnings = files.SelectMany(file => file.Warnings.Concat(file.Notes)).Distinct().ToList();
+                    path => progress.Report(L("WritingFile", Path.GetFileName(path))),
+                    pmxMotion: format is "pmx" or "all" ? new(document, animations) : null);
+                var warnings = scene.LevelDiagnostics.Select(issue => issue.Message).Distinct()
+                    .Select(message => L("LevelIssue", message)).ToList();
+                warnings.AddRange(scene.SummaryNotes);
 
                 int sharedInstances = scene.MeshPlacements.Count(placement =>
                     placement.IsSharedInstance);
@@ -938,7 +945,7 @@ public partial class MainWindow : Window
 
             int successful = result.Files.Count(file => file.Error is null);
             int failed = result.Files.Count - successful;
-            if (failed > 0 || result.Warnings.Count > 0)
+            if (failed > 0 || result.Warnings.Count > 0 || result.Files.Any(file => file.Warnings.Count + file.Notes.Count > 0))
                 LogPanel.IsExpanded = true;
             StatusText.Text = failed == 0
                 ? L("Finished", successful, outputDirectory)
@@ -950,6 +957,8 @@ public partial class MainWindow : Window
                 AddLog(file.Error is null
                     ? L("WrittenFile", file.Path)
                     : L("FailedFile", file.Path, file.Error));
+                foreach (string warning in file.DescribeWarnings(includeNotes: true))
+                    AddLog(L("WarningPrefix") + $"{Path.GetFileName(file.Path)} · {warning}");
             }
         }
         catch (Exception exception)
@@ -1061,7 +1070,7 @@ public partial class MainWindow : Window
         bool objOnly = format == "obj";
         SkeletonResourceCheckBox.IsEnabled = !objOnly && !_busy;
         ServiceNodesResourceCheckBox.IsEnabled = !objOnly && !_busy;
-        AnimationsResourceCheckBox.IsEnabled = format is not ("obj" or "pmx") && !_busy;
+        AnimationsResourceCheckBox.IsEnabled = format != "obj" && !_busy;
         MeshesResourceCheckBox.IsEnabled = !_busy;
         MaterialsResourceCheckBox.IsEnabled = !_busy;
         TexturesResourceCheckBox.IsEnabled = !_busy;
@@ -1304,9 +1313,6 @@ public partial class MainWindow : Window
             SmoExportResourceTypes.Materials | SmoExportResourceTypes.Textures;
         if (GetSelectedFormat() == "obj")
             resources = (resources & objResources) | (GetSelectedResourceTypes() & ~objResources);
-        else if (GetSelectedFormat() == "pmx")
-            resources = (resources & ~SmoExportResourceTypes.Animations) |
-                (GetSelectedResourceTypes() & SmoExportResourceTypes.Animations);
         SetSelectedResourceTypes(resources);
     }
 
@@ -1425,7 +1431,7 @@ public partial class MainWindow : Window
             return;
 
         AnimationSelectionPanel.IsEnabled =
-            !_busy && GetSelectedFormat() is not ("obj" or "pmx") && AnimationsResourceCheckBox.IsChecked == true;
+            !_busy && GetSelectedFormat() != "obj" && AnimationsResourceCheckBox.IsChecked == true;
     }
 
     private void AddLog(string message)

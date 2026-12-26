@@ -2,7 +2,8 @@ using System.Numerics;
 
 namespace SmoExporter.Core;
 
-internal sealed record PmxBone(string Name, Vector3 Position, int Parent, bool Visible);
+internal sealed record PmxBone(string Name, Vector3 Position, int Parent, bool Visible,
+    int? SourceNode = null, Matrix4x4? SourceInverseBind = null);
 
 internal readonly record struct PmxWeights(int Bone0, int Bone1, int Bone2, int Bone3, Vector4 Values)
 {
@@ -75,10 +76,20 @@ internal sealed class PmxRig
             while (pending.TryPop(out var node))
             {
                 int parent = node.ParentObjectIndex is int parentIndex ? _nodeBones[parentIndex] : -1;
-                Vector3 position = primaryBinds.TryGetValue(node.ObjectIndex, out var inverseBind)
-                    ? BindPosition(inverseBind, node.ObjectIndex)
-                    : PmxModel.Native(node.BindWorldMatrix.Translation);
-                _nodeBones.Add(node.ObjectIndex, Add(node.Name, position, parent, hasSkin));
+                Vector3 position;
+                Matrix4x4? motionInverseBind;
+                if (primaryBinds.TryGetValue(node.ObjectIndex, out var inverseBind))
+                {
+                    position = BindPosition(inverseBind, node.ObjectIndex);
+                    motionInverseBind = SmoExportCoordinateSystem.ToExportMatrix(inverseBind);
+                }
+                else
+                {
+                    var nativeBind = SmoExportCoordinateSystem.ToExportMatrix(node.BindWorldMatrix);
+                    position = nativeBind.Translation;
+                    motionInverseBind = Matrix4x4.Invert(nativeBind, out var inverse) ? inverse : null;
+                }
+                _nodeBones.Add(node.ObjectIndex, Add(node.Name, position, parent, hasSkin, node.ObjectIndex, motionInverseBind));
             }
         }
 
@@ -88,7 +99,8 @@ internal sealed class PmxRig
             if (!bindVariants.TryGetValue((node, inverseBind), out int bone))
             {
                 // Identical source names deliberately survive alternate skin bindings.
-                bone = Add(sourceNodes[node].Name, BindPosition(inverseBind, node), _nodeBones[node], visible: false);
+                bone = Add(sourceNodes[node].Name, BindPosition(inverseBind, node), _nodeBones[node], visible: false,
+                    node, SmoExportCoordinateSystem.ToExportMatrix(inverseBind));
                 bindVariants.Add((node, inverseBind), bone);
             }
             _paletteBones.Add(slot, bone);
@@ -140,10 +152,11 @@ internal sealed class PmxRig
         return PmxModel.Native(bind.Translation);
     }
 
-    private int Add(string name, Vector3 position, int parent, bool visible)
+    private int Add(string name, Vector3 position, int parent, bool visible,
+        int? sourceNode = null, Matrix4x4? sourceInverseBind = null)
     {
         PmxModel.ValidateFinite(position);
-        _bones.Add(new(name, position, parent, visible));
+        _bones.Add(new(name, position, parent, visible, sourceNode, sourceInverseBind));
         return _bones.Count - 1;
     }
 }

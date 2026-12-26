@@ -7,7 +7,10 @@ namespace SmoExporter.Core;
 
 public static class GlbExporter
 {
-    public static void Export(SmoExportScene scene, string outputPath)
+    public static void Export(SmoExportScene scene, string outputPath) =>
+        ExportWithDiagnostics(scene, outputPath);
+
+    internal static SmoExportScene ExportWithDiagnostics(SmoExportScene scene, string outputPath)
     {
         ArgumentNullException.ThrowIfNull(scene);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
@@ -15,10 +18,12 @@ public static class GlbExporter
         string directory = Path.GetDirectoryName(fullPath)!;
         Directory.CreateDirectory(directory);
         string stagedPath = Path.Combine(directory, $".smo-export-{Guid.NewGuid():N}.tmp");
+        scene = SmoMaterialPlaybackProjection.ForGlb(SmoExportDiagnostics.ForFormat(scene, SmoExportFormat.Glb));
         try
         {
             Write(scene, stagedPath);
             File.Move(stagedPath, fullPath, overwrite: true);
+            return scene;
         }
         finally
         {
@@ -211,7 +216,7 @@ public static class GlbExporter
             gltfSkins.Add(gltfSkin);
         }
 
-        int? AddTexture(SmoExportTexture? texture, bool opaqueRgb)
+        int? AddTexture(SmoExportTexture? texture, bool opaqueRgb, bool animated = false)
         {
             if (texture is null)
                 return null;
@@ -236,19 +241,21 @@ public static class GlbExporter
                 bufferView = imageView
             });
             existing = textures.Count;
-            textures.Add(new { source = imageIndex });
+            textures.Add(new { source = imageIndex, sampler = animated ? 0 : (int?)null });
             textureIndices[key] = existing;
             return existing;
         }
 
         var materialIndices = new Dictionary<(Vector4 Color, int? Texture, int? Effect, bool Blend), int>();
+        var materialTracks = new List<(int Index, SmoGlbMaterialPlayback Track)>();
         int? GetMaterialIndex(SmoExportMesh mesh)
         {
             if (!includeMaterials)
                 return null;
 
+            var playback = includeTextures ? mesh.GlbMaterialPlayback : null;
             int? textureIndex = includeTextures
-                ? AddTexture(mesh.Texture, opaqueRgb: !mesh.UsesAlphaBlend) : null;
+                ? AddTexture(mesh.Texture, opaqueRgb: !mesh.UsesAlphaBlend, animated: playback is not null) : null;
             int? effectTextureIndex = includeTextures
                 ? AddTexture(mesh.EffectTexture, opaqueRgb: true) : null;
             var key = (mesh.MaterialColor, textureIndex, effectTextureIndex, mesh.UsesAlphaBlend);
@@ -262,7 +269,11 @@ public static class GlbExporter
                 ["roughnessFactor"] = 1f
             };
             if (textureIndex.HasValue)
-                pbr["baseColorTexture"] = new { index = textureIndex.Value };
+                pbr["baseColorTexture"] = playback is null ? new { index = textureIndex.Value } : new
+                {
+                    index = textureIndex.Value,
+                    extensions = new { KHR_texture_transform = new { offset = ToArray(playback.Offsets[0]) } }
+                };
             var material = new Dictionary<string, object>
             {
                 ["name"] = CleanName(mesh.Name, $"material_{mesh.ObjectIndex}"),
@@ -278,6 +289,8 @@ public static class GlbExporter
             }
             index = materials.Count;
             materials.Add(material);
+            if (playback is not null)
+                materialTracks.Add((index, playback));
             materialIndices.Add(key, index);
             return index;
         }
@@ -504,6 +517,34 @@ public static class GlbExporter
             if (gltfAnimation is not null)
                 gltfAnimations.Add(gltfAnimation);
         }
+        foreach (var group in materialTracks.GroupBy(item => item.Track.MaterialObjectIndex))
+        {
+            var samplers = new List<object>();
+            var channels = new List<object>();
+            foreach (var (index, track) in group)
+            {
+                if (!animationInputAccessors.TryGetValue(track.Times, out int input))
+                    animationInputAccessors.Add(track.Times, input = AddPackedScalarAccessor(animationBuffer, accessors, track.Times));
+                int outputAccessor = AddPackedVector2Accessor(animationBuffer, accessors, track.Offsets);
+                channels.Add(new
+                {
+                    sampler = samplers.Count,
+                    target = new
+                    {
+                        path = "pointer",
+                        extensions = new
+                        {
+                            KHR_animation_pointer = new
+                            {
+                                pointer = $"/materials/{index}/pbrMetallicRoughness/baseColorTexture/extensions/KHR_texture_transform/offset"
+                            }
+                        }
+                    }
+                });
+                samplers.Add(new { input, output = outputAccessor, interpolation = "STEP" });
+            }
+            gltfAnimations.Add(new { name = $"Material {group.Key} textures", samplers, channels });
+        }
 
         int binaryLength = checked((int)binary.Length);
         int[] sceneRoots = gltfParents
@@ -534,7 +575,17 @@ public static class GlbExporter
                 sparkplugPlacementCount = scene.MeshPlacements.Count,
                 sparkplugSharedInstanceCount = scene.MeshPlacements.Count(
                     placement => placement.IsSharedInstance),
-                warnings = scene.Warnings
+                warnings = scene.Warnings,
+                diagnostics = scene.Diagnostics.Select(issue => new
+                {
+                    issue.Message,
+                    issue.Mesh,
+                    issue.Occurrence,
+                    issue.MaterialObjectIndex,
+                    clip = Path.GetFileName(issue.Clip)
+                }),
+                levelDiagnostics = scene.LevelDiagnostics.Select(issue => new { issue.Message, issue.Mesh, issue.Occurrence }),
+                summary = scene.SummaryNotes
             }
         };
         if (nodes.Count > 0) root["nodes"] = nodes;
@@ -543,6 +594,12 @@ public static class GlbExporter
         if (gltfAnimations.Count > 0) root["animations"] = gltfAnimations;
         if (materials.Count > 0) root["materials"] = materials;
         if (textures.Count > 0) root["textures"] = textures;
+        if (materialTracks.Count > 0)
+        {
+            root["extensionsUsed"] = new[] { "KHR_animation_pointer", "KHR_texture_transform" };
+            // Avoid mip levels blending neighboring frames in the atlas.
+            root["samplers"] = new[] { new { magFilter = 9729, minFilter = 9729, wrapS = 33071, wrapT = 33071 } };
+        }
         if (images.Count > 0) root["images"] = images;
         if (accessors.Count > 0) root["accessors"] = accessors;
         if (views.Count > 0) root["bufferViews"] = views;
@@ -927,6 +984,25 @@ public static class GlbExporter
         {
             bufferView = view, byteOffset = offset,
             componentType = 5126, count = values.Length, type = "VEC3"
+        });
+        return result;
+    }
+
+    private static int AddPackedVector2Accessor(
+        PackedBufferView buffer, List<object> accessors, Vector2[] values)
+    {
+        byte[] bytes = new byte[checked(values.Length * 8)];
+        for (int index = 0; index < values.Length; index++)
+        {
+            WriteSingle(bytes, index * 8, values[index].X);
+            WriteSingle(bytes, index * 8 + 4, values[index].Y);
+        }
+        (int view, int offset) = buffer.Write(bytes);
+        int result = accessors.Count;
+        accessors.Add(new
+        {
+            bufferView = view, byteOffset = offset,
+            componentType = 5126, count = values.Length, type = "VEC2"
         });
         return result;
     }

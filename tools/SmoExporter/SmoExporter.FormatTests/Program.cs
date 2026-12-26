@@ -7,14 +7,20 @@ using SmoViewer.Core;
 int checks = 0;
 if (args is ["--pmx-format", string pmxOutput])
     return PmxFormatRegression.Run(pmxOutput);
+if (args is ["--pmx-motion", string motionOutput, string motionSmo, .. var motionClips] && motionClips.Length != 0)
+    return PmxMotionRegression.Run(motionOutput, motionSmo, motionClips);
 if (args is ["--texture-color-bake"])
     return TextureColorBakeRegression.Run();
+if (args is ["--material-playback", string playbackSmo, string playbackOutput])
+    return MaterialPlaybackRegression.Run(playbackSmo, playbackOutput);
 if (args is ["--glb-skin-weights", string weightSmo, string weightOutput])
     return SkinWeightExportRegression.Run(weightSmo, weightOutput);
 if (args is ["--fbx-skin-weights", string fbxWeightSmo, string fbxWeightOutput, string fbxBridge])
     return SkinWeightExportRegression.Run(fbxWeightSmo, fbxWeightOutput, "FBX", fbxBridge);
 if (args is ["--export-selection", string selectionSmo, string selectionSkin, string selectionOutput])
     return ExportSelectionRegression.Run(selectionSmo, selectionSkin, selectionOutput);
+if (args is ["--export-diagnostics", string alfea, string character, string validSan, string invalidSan, string diagnosticsOutput])
+    return ExportDiagnosticsRegression.Run(alfea, character, validSan, invalidSan, diagnosticsOutput);
 if (args is ["--export-occurrences", string occurrenceSmo, string occurrenceOutput])
     return ExportOccurrenceRegression.Run(occurrenceSmo, occurrenceOutput, false);
 if (args is ["--export-occurrences", string fbxOccurrenceSmo, string fbxOccurrenceOutput, "--fbx"])

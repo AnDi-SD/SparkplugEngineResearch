@@ -1,3 +1,4 @@
+using System.Globalization;
 using SmoExporter.Core;
 using SmoViewer.Core;
 
@@ -7,7 +8,9 @@ if (args.Length == 0 || args.Contains("--help"))
     Console.WriteLine("Level modes: --level-only | --bake-instances | --preserve-instances | --mesh objectIndex ...");
     Console.WriteLine("Without format switches both GLB and OBJ are exported.");
     Console.WriteLine("--bake-vertex-colors [--bake-size 512] writes supported vertex-color materials as textures.");
+    Console.WriteLine("GLB includes supported texture animations. --material-time 0.25 exports a static material snapshot instead.");
     Console.WriteLine("--pmx exports an MMD model with source names and automatically bakes supported vertex colors.");
+    Console.WriteLine("Use --pmx --animation clip.san to also export a VMD for that model. Repeat --animation for multiple clips.");
     return args.Length == 0 ? 2 : 0;
 }
 
@@ -70,11 +73,19 @@ static int Run(string[] args)
         : SmoExportResourceTypes.All;
 
     bool bakeVertexColors = args.Contains("--bake-vertex-colors");
+    float? materialTime = null;
+    if (GetOption(args, "--material-time") is { } time)
+    {
+        if (!float.TryParse(time, NumberStyles.Float, CultureInfo.InvariantCulture, out float seconds) ||
+            !float.IsFinite(seconds) || seconds < 0f)
+            throw new ArgumentException("--material-time requires finite, non-negative seconds (for example 0.25).");
+        materialTime = seconds;
+    }
     int? bakeSize = null;
     if (GetOption(args, "--bake-size") is { } size)
     {
-        if (!(bakeVertexColors || pmx) || !int.TryParse(size, out int requestedSize) || requestedSize is < 16 or > 2048)
-            throw new ArgumentException("--bake-size accepts an integer from 16 to 2048 with --bake-vertex-colors or --pmx.");
+        if (!(bakeVertexColors || pmx || glb || materialTime.HasValue) || !int.TryParse(size, out int requestedSize) || requestedSize is < 16 or > 2048)
+            throw new ArgumentException("--bake-size accepts an integer from 16 to 2048 for GLB, PMX, or explicit texture baking.");
         bakeSize = requestedSize;
     }
 
@@ -88,13 +99,15 @@ static int Run(string[] args)
             SelectedMeshObjectIndices: selectedMeshes.ToHashSet())
         {
             BakeVertexColors = bakeVertexColors,
-            BakedTextureSize = bakeSize
+            BakedTextureSize = bakeSize,
+            MaterialTimeSeconds = materialTime,
+            AnimateGlbMaterials = glb,
+            AllowPartialAnimations = pmx && (glb || fbx)
         });
     SmoExportFormat formats = (glb ? SmoExportFormat.Glb : 0) |
         (fbx ? SmoExportFormat.Fbx : 0) | (obj ? SmoExportFormat.Obj : 0) | (pmx ? SmoExportFormat.Pmx : 0);
-    var results = SmoExportFiles.Write(scene, outputDirectory, formats, pmxTextureBakeSize: bakeSize);
-    if (pmx && !(glb || fbx) && requestedAnimations.Length > 0)
-        Console.Error.WriteLine("warning: PMX_MODEL_ONLY: SAN clips are exported with GLB or FBX.");
+    var results = SmoExportFiles.Write(scene, outputDirectory, formats, pmxTextureBakeSize: bakeSize,
+        pmxMotion: pmx ? new(document, requestedAnimations) : null);
     foreach (var result in results)
     {
         if (result.Error is null)
@@ -105,13 +118,17 @@ static int Run(string[] args)
         }
         else
             Console.Error.WriteLine($"Failed {result.Path}: {result.Error}");
+        foreach (string warning in result.DescribeWarnings())
+            Console.Error.WriteLine($"warning: {warning} ({Path.GetFileName(result.Path)})");
     }
     Console.WriteLine($"Detected: {profile.Kind} ({profile.Reason})");
     var warnings = results.SelectMany(result => result.Warnings).Distinct().ToArray();
     Console.WriteLine($"Meshes: {scene.Meshes.Count}; placements: " +
-                      $"{scene.MeshPlacements.Count}; warnings: {warnings.Length}");
-    foreach (string warning in warnings)
-        Console.Error.WriteLine($"warning: {warning}");
+                      $"{scene.MeshPlacements.Count}; warnings: {warnings.Length}; level issues: {scene.LevelDiagnostics.Count}");
+    foreach (string warning in scene.LevelDiagnostics.Select(issue => issue.Message).Distinct())
+        Console.Error.WriteLine($"level: {warning}");
+    foreach (string note in scene.SummaryNotes)
+        Console.WriteLine(note);
     return scene.Meshes.Count == 0 || results.Any(result => result.Error is not null) ? 1 : 0;
 }
 

@@ -58,9 +58,33 @@ internal static class TextureColorBakeRegression
             new(1, 1, new byte[] { 255, 0, 0, 128 }, true), 32);
         Check(overlay.Bgra32.AsSpan((8 * 32 + 8) * 4, 4).SequenceEqual(new byte[] { 64, 0, 191, 255 }),
             "Opaque base plus source-alpha overlay composites colors and keeps the surface opaque.");
+        CheckMaterialFrame(Check);
         CheckUniformOverlay(Check);
-        Console.WriteLine($"PASS: {checks} format-independent vertex color bake checks");
+        Console.WriteLine($"PASS: {checks} format-independent texture baking checks");
         return 0;
+    }
+
+    private static void CheckMaterialFrame(Action<bool, string> check)
+    {
+        const int center = (8 * 32 + 8) * 4;
+        uint[] triangle = [0, 1, 2];
+        Vector2[] uv = [Vector2.Zero, Vector2.UnitX, Vector2.UnitY];
+        var opaqueRed = new MaterialTexturePass([], null, new(1, 0, 0, 0),
+            MaterialVertexColor.None, false, MaterialPassBlend.Opaque);
+        var blueGlow = new MaterialTexturePass(uv, new(1, 1, new byte[] { 255, 0, 0, 64 }, true),
+            new(1, 1, 1, 0), MaterialVertexColor.None, true, MaterialPassBlend.Additive);
+        var opaque = TextureColorBaker.BakeMaterialFrame(3, [], triangle, [opaqueRed, blueGlow], 32);
+        check(opaque.Bgra32.AsSpan(center, 4).SequenceEqual(new byte[] { 64, 0, 255, 255 }),
+            "The opaque pass covers the surface, and SELECTARG1 uses texture alpha for the additive pass.");
+        var transparentRed = opaqueRed with { Blend = MaterialPassBlend.Alpha, VertexColor = MaterialVertexColor.Replace };
+        Vector4[] colors = [new(1, 0, 0, 128f / 255), new(1, 0, 0, 128f / 255), new(1, 0, 0, 128f / 255)];
+        var transparent = TextureColorBaker.BakeMaterialFrame(3, colors, triangle, [transparentRed, blueGlow], 32);
+        check(transparent.Bgra32.AsSpan(center, 4).SequenceEqual(new byte[] { 128, 0, 255, 128 }),
+            "The transparent pass retains vertex coverage and stores the additive contribution in straight RGB.");
+        var colored = transparentRed with { Diffuse = new(0, .5f, 1, .25f), VertexColor = MaterialVertexColor.None };
+        var frame = TextureColorBaker.BakeMaterialFrame(3, [], triangle, [colored], 32);
+        check(frame.Bgra32.AsSpan(center, 4).SequenceEqual(new byte[] { 255, 128, 0, 64 }),
+            "An untextured pass preserves the sampled material RGB and diffuse alpha.");
     }
 
     private static void CheckUniformOverlay(Action<bool, string> check)
@@ -142,7 +166,7 @@ internal static class TextureColorBakeRegression
             !opaqueBases.Meshes[0].UsesAlphaBlend && ReferenceEquals(opaqueBases.Meshes[1], tinted),
             "Default projection bakes only the opaque base with a uniformly zero-alpha overlay.");
         check(opaqueBases.Warnings.Contains(layerWarning) &&
-            opaqueBases.Warnings.Any(warning => warning.StartsWith("STATIC_OPAQUE_BASE_BAKED:", StringComparison.Ordinal)),
+            opaqueBases.SummaryNotes.Any(note => note.StartsWith("STATIC_OPAQUE_BASE_BAKED:", StringComparison.Ordinal)),
             "Partial default projection reports the baked base and keeps the warning for the remaining overlay.");
 
         var completed = SmoBakedTextures.Apply(opaqueBases, atlasSize);
@@ -153,5 +177,29 @@ internal static class TextureColorBakeRegression
             baked.Meshes[1].Texture is { } directTint &&
             completedTint.Bgra32Pixels.Span.SequenceEqual(directTint.Bgra32Pixels.Span),
             "A full bake completes the remaining overlay and clears the shared material warning.");
+
+        var cutout = mesh with
+        {
+            UniformVertexColor = null,
+            Colors = [new(.5f, 1, 1, .5f), new(.5f, 1, 1, .5f), new(.5f, 1, 1, .5f)],
+            Texture = SmoSceneBuilder.BuildExportTexture(5, "overlay", 1, 1, overlayTexture.Texture!.Bgra32Pixels),
+            LoadedMaterial = material with { ColorControllerId = 123, Passes = [new(2, [overlayLayer])] },
+            MaterialDraw = new(materialIndex, 1, [overlayPass with
+            {
+                Raster = overlayPass.Raster with { AlphaReference = 64 },
+                Stages = [baseStage with { Texture = overlayTexture }, disabledStage]
+            }])
+        };
+        var cutoutPass = cutout.MaterialDraw!.Passes[0];
+        var stricter = cutout with
+        {
+            MaterialDraw = new(materialIndex, 1, [cutoutPass with { Raster = cutoutPass.Raster with { AlphaReference = 65 } }])
+        };
+        var cutouts = SmoBakedTextures.Apply(scene with { Meshes = [cutout, stricter], Warnings = [] }, atlasSize);
+        check(cutouts.Meshes[0].Texture?.Bgra32Pixels.Span[atlasPixel + 3] == 64 &&
+            cutouts.Meshes[1].Texture?.Bgra32Pixels.Span[atlasPixel + 3] == 0,
+            "The exact GREATER_EQUAL alpha reference passes while the higher reference clears the same texel.");
+        check(cutouts.Meshes.All(value => value.Colors.Length == 0) && cutouts.Warnings.Count == 0,
+            "A material color controller does not suppress baking a confirmed vertex-diffuse pass.");
     }
 }

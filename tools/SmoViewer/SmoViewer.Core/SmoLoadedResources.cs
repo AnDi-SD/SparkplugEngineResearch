@@ -97,7 +97,8 @@ public sealed class SmoLoadedResources
                 pointer = NativeMethods.Check(NativeMethods.spv_graph_load_for_tools(bytes, checked((uint)document.Data.Length),1));
             using var graph = new GraphHandle(pointer);
             var legacyTextureIds=SparkplugGraphCompatibility.ReadTextureIds(graph);
-            CompatibilityIssues=Array.AsReadOnly(legacyTextureIds.Select(SparkplugGraphCompatibility.Describe).ToArray());
+            var compatibilityIssues=legacyTextureIds.Select(SparkplugGraphCompatibility.Describe).ToList();
+            CompatibilityIssues=compatibilityIssues.AsReadOnly();
             try { ReferenceTrace = SmoFileReferenceTrace.Read(document, graph); }
             catch (InvalidDataException exception) { ReferenceTraceIssue = exception.Message; }
             Navigation = NavigationSnapshot.Read(graph);
@@ -170,13 +171,18 @@ public sealed class SmoLoadedResources
             {
                 NativeMethods.Check(NativeMethods.spv_graph_particle(graph,entry.Id,out var p));
                 NativeMethods.Check(NativeMethods.spv_graph_particle_pool(graph,entry.Id,out var poolInfo,null,0));
-                if(poolInfo.Initialized!=1||poolInfo.Count>1024)throw new InvalidDataException("Particle CPU pool is not initialized within its supported bounds.");
-                var nativeRecords=new NativeMethods.ParticleRecord[checked((int)poolInfo.Count)];
-                fixed(NativeMethods.ParticleRecord* records=nativeRecords)
-                    NativeMethods.Check(NativeMethods.spv_graph_particle_pool(graph,entry.Id,out poolInfo,records,poolInfo.Count));
-                var poolSnapshot=new SmoParticlePoolSnapshot(poolInfo.First,poolInfo.Boundary,
-                    Array.AsReadOnly(nativeRecords.Select(record=>new SmoParticleRecord(record.Position,record.Velocity,record.Birth,record.Lifetime,
-                        record.Written!=0,record.Previous,record.Next)).ToArray()));
+                if(poolInfo.Initialized>1||poolInfo.Count>1024)throw new InvalidDataException("Invalid Particle CPU pool output.");
+                SmoParticlePoolSnapshot? poolSnapshot=null;
+                if(poolInfo.Initialized==1)
+                {
+                    var nativeRecords=new NativeMethods.ParticleRecord[checked((int)poolInfo.Count)];
+                    fixed(NativeMethods.ParticleRecord* records=nativeRecords)
+                        NativeMethods.Check(NativeMethods.spv_graph_particle_pool(graph,entry.Id,out poolInfo,records,poolInfo.Count));
+                    poolSnapshot=new(poolInfo.First,poolInfo.Boundary,
+                        Array.AsReadOnly(nativeRecords.Select(record=>new SmoParticleRecord(record.Position,record.Velocity,record.Birth,record.Lifetime,
+                            record.Written!=0,record.Previous,record.Next)).ToArray()));
+                }
+                else compatibilityIssues.Add($"PARTICLE_CPU_PREVIEW_UNAVAILABLE: Particle system [{entry.Index}] has no supported CPU pool.");
                 Vector3 position=new(p.Region[0],p.Region[1],p.Region[2]);
                 object region=p.RegionType switch {
                     1 when p.RegionValues==3=>new SmoParticlePointRegion(position),

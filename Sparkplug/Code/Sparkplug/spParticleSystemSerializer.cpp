@@ -45,7 +45,8 @@ namespace sparkplug::reconstruction
                 if(!Finite(p)||!regionSeen)
                     return cursor.Fail("Particle initialization requires finite parameters and one region");
                 std::string reason;
-                if(!object->InitializeForAnalysis(nullptr,&reason))return cursor.Fail(reason.c_str());
+                if(!object->InitializeForAnalysis(nullptr,&reason)&&!allowUnsupportedCpuPoolForTools_)
+                    return cursor.Fail(reason.c_str());
                 return true;
             }
             const auto id=header->fieldID;bool read=false;

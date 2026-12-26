@@ -7,18 +7,26 @@ public static class PmxExporter
     public static (IReadOnlyList<string> Warnings, IReadOnlyList<string> Notes) Export(
         SmoExportScene scene, string path, int? textureBakeSize = null)
     {
+        var (prepared, notes) = Export(scene, path, textureBakeSize, out _);
+        return (prepared.Warnings, notes);
+    }
+
+    internal static (SmoExportScene Scene, IReadOnlyList<string> Notes) Export(
+        SmoExportScene scene, string path, int? textureBakeSize, out PmxModel model)
+    {
         ArgumentNullException.ThrowIfNull(scene);
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        scene = SmoExportDiagnostics.ForFormat(scene, SmoExportFormat.Pmx);
         ValidateCompatibility(scene);
 
         // PMX has no vertex-color stream. Prepare just this output's scene so
         // GLB and FBX can retain their original streams in a combined export.
         var prepared = (scene.Resources & SmoExportResourceTypes.Textures) != 0
             ? SmoBakedTextures.Apply(scene, textureBakeSize) : scene;
-        var model = new PmxModel(prepared);
+        var preparedModel = new PmxModel(prepared);
+        model = preparedModel;
         var notes = model.Notes.ToList();
-        if (scene.Animations.Count > 0)
-            notes.Add("PMX_MODEL_ONLY: SAN clips belong to the selected GLB/FBX outputs.");
+        notes.AddRange(prepared.SummaryNotes.Except(scene.SummaryNotes, StringComparer.Ordinal));
         if (scene.MeshPlacements.Any(placement => placement.IsSharedInstance))
             notes.Add("PMX_EXPANDED_PLACEMENTS: Shared geometry is expanded into a single PMX model.");
 
@@ -34,8 +42,8 @@ public static class PmxExporter
                 WriteTexture(Path.Combine(textureDirectory, texture.FileName), texture);
         }
 
-        WriteAtomically(fullPath, stream => PmxBinaryWriter.Write(stream, model, textureFolder), overwrite: true);
-        return (prepared.Warnings, notes);
+        WriteAtomically(fullPath, stream => PmxBinaryWriter.Write(stream, preparedModel, textureFolder), overwrite: true);
+        return (prepared, notes);
     }
 
     internal static void ValidateCompatibility(SmoExportScene scene)
@@ -64,7 +72,7 @@ public static class PmxExporter
             throw new IOException($"A different file already occupies the PMX texture path '{path}'.");
     }
 
-    private static void WriteAtomically(string path, Action<Stream> write, bool overwrite)
+    internal static void WriteAtomically(string path, Action<Stream> write, bool overwrite)
     {
         string temporary = Path.Combine(Path.GetDirectoryName(path)!, $".smo-pmx-{Guid.NewGuid():N}.tmp");
         try

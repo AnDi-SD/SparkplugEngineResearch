@@ -273,10 +273,10 @@ alpha, which OBJ lacks.
 
 ## Known limitations
 
-- The selection export warning count can include warnings about other objects
-  in the level. The **Unknown** catalog tab lists level diagnostics. Select an
-  entry to see its text in the inspector's **Diagnostics** section. GLB also
-  stores the messages in `extras.warnings`.
+- The selection export warning count covers the selected objects. The
+  **Unknown** catalog tab lists level diagnostics. Select an entry to see its
+  text in the inspector's **Diagnostics** section. GLB stores selection
+  warnings in `extras.warnings` and level issues in `extras.levelDiagnostics`.
 - Geometry export skips particle systems. A source model with no explicit
   material may depend on the game renderer's current or default state.
   Visual parity in an external editor requires separate verification in

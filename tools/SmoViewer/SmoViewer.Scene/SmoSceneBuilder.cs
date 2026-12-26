@@ -62,7 +62,11 @@ public sealed record SmoPreparedScene(
     IReadOnlyList<SmoSharedMeshInstanceInfo> SharedMeshInstances)
 {
     public IReadOnlyList<SmoSceneText> Texts {get;init;}=[];
+    public IReadOnlyList<SmoSceneIssue> Issues { get; init; } = [];
 }
+
+public sealed record SmoSceneIssue(string Message, int RenderableObjectIndex,
+    SmoRenderOccurrenceKey OccurrenceKey, int? MeshObjectIndex, bool IsLevelIssue = false);
 
 public sealed record SmoSceneText(SmoLoadedText Text,SmoRenderOccurrenceKey OccurrenceKey,
     Matrix4x4 WorldTransform,int? RigidNodeObjectIndex,SmoRenderContainerKind ContainerKind)
@@ -89,6 +93,7 @@ public static class SmoSceneBuilder
             .ToDictionary(value => value.ObjectIndex, value => value.Skin!);
         var decodeErrors = catalog.Issues.ToList();
         var textureIssues = new List<string>();
+        var issues = new List<SmoSceneIssue>();
         textureIssues.AddRange(loaded.PreviewMaterialIssues);
         if (loaded.LoadIssue is not null) decodeErrors.Add(loaded.LoadIssue);
         if (loaded.SceneIssue is not null) decodeErrors.Add(loaded.SceneIssue);
@@ -114,6 +119,7 @@ public static class SmoSceneBuilder
         {
             if (occurrence.Issue is not null)
             {
+                issues.Add(new(occurrence.Issue, occurrence.RenderableObjectIndex, occurrence.Key, null, IsLevelIssue: true));
                 decodeErrors.Add(occurrence.Issue);
                 continue;
             }
@@ -130,7 +136,9 @@ public static class SmoSceneBuilder
             var modelEntry = document.Objects[modelIndex];
             if (model.MeshObjectIndex is not int meshIndex)
             {
-                decodeErrors.Add($"MODEL_WITHOUT_MESH: [{modelIndex}] {modelEntry.Name}.");
+                string message = $"MODEL_WITHOUT_MESH: [{modelIndex}] {modelEntry.Name}.";
+                issues.Add(new(message, modelIndex, occurrence.Key, null, IsLevelIssue: true));
+                decodeErrors.Add(message);
                 continue;
             }
             if (!meshes.TryGetValue(meshIndex, out var mesh)) continue;
@@ -138,22 +146,24 @@ public static class SmoSceneBuilder
             if (skin is not null && model.SkinIssue is not null) continue;
             bindings.TryGetValue(modelIndex, out var binding);
             bool commonDraw = model.Material is not null && loaded.PreviewMaterialDraws.ContainsKey(model.Material.ObjectIndex);
-            if (binding is not null) textureIssues.AddRange(binding.Diagnostics.Where(issue =>
-                !commonDraw || !issue.StartsWith("MATERIAL_UV_FRONTEND_PENDING:", StringComparison.Ordinal)));
+            if (binding is not null)
+                foreach (string issue in binding.Diagnostics.Where(issue =>
+                    !commonDraw || !issue.StartsWith("MATERIAL_UV_FRONTEND_PENDING:", StringComparison.Ordinal)))
+                    AddTextureIssue(issue);
             if (binding?.Issue is string bindingIssue &&
-                (!commonDraw || !bindingIssue.StartsWith("MATERIAL_FRONTEND_SHAPE:", StringComparison.Ordinal))) textureIssues.Add(bindingIssue);
+                (!commonDraw || !bindingIssue.StartsWith("MATERIAL_FRONTEND_SHAPE:", StringComparison.Ordinal))) AddTextureIssue(bindingIssue);
             var texture = binding?.Issue is null && mesh.HasTextureCoordinates ? binding?.Texture : null;
             if (binding?.Texture is not null && !mesh.HasTextureCoordinates)
-                textureIssues.Add($"UNSUPPORTED_VERTEX_UV_LAYOUT: Mesh [{meshIndex}] \"{mesh.Name}\" uses format 0x{mesh.VertexFormat:X} with serialized stride {mesh.Stride}.");
+                AddTextureIssue($"UNSUPPORTED_VERTEX_UV_LAYOUT: Mesh [{meshIndex}] \"{mesh.Name}\" uses format 0x{mesh.VertexFormat:X} with serialized stride {mesh.Stride}.");
             var state = binding?.MaterialRenderState;
             if (state is not null && !commonDraw)
             {
                 state = SmoMaterialRenderState.BindToRenderable(state, mesh, skin, texture);
                 if (state.LoadIssueDiagnostic is string diagnostic)
-                    textureIssues.Add($"MATERIAL_RENDER_STATE: Model [{modelIndex}]: {diagnostic} {state.Summary}");
+                    AddTextureIssue($"MATERIAL_RENDER_STATE: Model [{modelIndex}]: {diagnostic} {state.Summary}");
                 var granularity = SmoAlphaRunGranularityAnalyzer.Analyze(mesh, state, skin);
                 if (granularity.Diagnostic is string alphaDiagnostic)
-                    textureIssues.Add($"{alphaDiagnostic} Model [{modelIndex}], mesh [{meshIndex}].");
+                    AddTextureIssue($"{alphaDiagnostic} Model [{modelIndex}], mesh [{meshIndex}].");
             }
             IReadOnlyDictionary<int, float> boneInfluences = new ReadOnlyDictionary<int, float>(new Dictionary<int, float>());
             if (skin is not null)
@@ -197,23 +207,37 @@ public static class SmoSceneBuilder
                 ContainerKind = container.Kind,
                 SkyPose=container.SkyPose
             });
+
+            void AddTextureIssue(string message)
+            {
+                textureIssues.Add(message);
+                issues.Add(new(message, modelIndex, occurrence.Key, meshIndex));
+            }
         }
         foreach (int index in loaded.Models.Keys.Except(loaded.RenderOccurrences.Select(value => value.RenderableObjectIndex)))
             decodeErrors.Add($"UNATTACHED_RENDERABLE: [{index}] is loaded but has no render support membership.");
 
         var faceDiffuse = SmoImportedFaceDiffuseAnalyzer.Analyze(meshes.Values.ToArray());
         if (faceDiffuse.Diagnostic is string faceDiagnostic) textureIssues.Add(faceDiagnostic);
-        ApplyAlphaOrderingDiagnostics(renderMeshes, textureIssues);
+        ApplyAlphaOrderingDiagnostics(renderMeshes, (mesh, message) =>
+        {
+            textureIssues.Add(message);
+            issues.Add(new(message, mesh.RenderableObjectIndex!.Value, mesh.OccurrenceKey!.Value, mesh.Mesh.ObjectIndex));
+        });
         return new SmoPreparedScene(document, meshIds.Length,
             renderMeshes.AsReadOnly(), decodeErrors.AsReadOnly(),
             Array.AsReadOnly(textureIssues.Distinct().ToArray()), faceDiffuse,
             new ReadOnlyDictionary<int, SmoSkin>(skins), nodeHierarchy,
-            loaded.NodeWorlds, sharedInstances.AsReadOnly()){Texts=renderTexts.AsReadOnly()};
+            loaded.NodeWorlds, sharedInstances.AsReadOnly())
+        {
+            Texts = renderTexts.AsReadOnly(),
+            Issues = issues.AsReadOnly()
+        };
     }
 
     private static void ApplyAlphaOrderingDiagnostics(
         List<SmoSceneMesh> renderMeshes,
-        ICollection<string> textureIssues)
+        Action<SmoSceneMesh, string> addTextureIssue)
     {
         SmoAlphaDecalOpaqueSurface[] opaqueSurfaces = renderMeshes
             .Where(renderMesh =>
@@ -248,13 +272,13 @@ public static class SmoSceneBuilder
                     opaqueSurfaces);
             if (depthInfo.Diagnostic is string depthDiagnostic)
             {
-                textureIssues.Add(
+                addTextureIssue(renderMesh,
                     $"{depthDiagnostic} Mesh [{renderMesh.Mesh.ObjectIndex}] " +
                     $"\"{renderMesh.Mesh.Name}\".");
             }
             if (largeAlphaInfo.Diagnostic is string largeAlphaDiagnostic)
             {
-                textureIssues.Add(
+                addTextureIssue(renderMesh,
                     $"{largeAlphaDiagnostic} Mesh " +
                     $"[{renderMesh.Mesh.ObjectIndex}] " +
                     $"\"{renderMesh.Mesh.Name}\".");

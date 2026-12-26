@@ -16,7 +16,10 @@ public sealed record SmoLevelExportResult(
     int EntityCount,
     int MeshCount,
     int PlacementCount,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings)
+{
+    public IReadOnlyList<SmoExportDiagnostic> LevelDiagnostics { get; init; } = [];
+}
 
 /// <summary>
 /// Adapts mutable level-editor selection to the shared SmoExporter.Core scene.
@@ -76,19 +79,24 @@ public static class SmoLevelExportService
             fullPath = Path.ChangeExtension(fullPath, expectedExtension);
         }
 
-        switch (format)
+        var exportFormat = format switch
         {
-            case SmoLevelExportFormat.Glb:
+            SmoLevelExportFormat.Glb => SmoExportFormat.Glb,
+            SmoLevelExportFormat.Fbx => SmoExportFormat.Fbx,
+            SmoLevelExportFormat.Obj => SmoExportFormat.Obj,
+            _ => throw new ArgumentOutOfRangeException(nameof(format), format, null)
+        };
+        switch (exportFormat)
+        {
+            case SmoExportFormat.Glb:
                 GlbExporter.Export(scene, fullPath);
                 break;
-            case SmoLevelExportFormat.Fbx:
+            case SmoExportFormat.Fbx:
                 FbxExporter.Export(scene, fullPath);
                 break;
-            case SmoLevelExportFormat.Obj:
+            case SmoExportFormat.Obj:
                 ObjExporter.Export(scene, fullPath);
                 break;
-            default:
-                throw new ArgumentOutOfRangeException(nameof(format), format, null);
         }
         return new SmoLevelExportResult(
             fullPath,
@@ -96,7 +104,10 @@ public static class SmoLevelExportService
             requested.Count(id => document.GetEntity(id).Parts.Count > 0),
             scene.Meshes.Count,
             scene.MeshPlacements.Count,
-            scene.Warnings);
+            scene.Warnings.Concat(SmoExportFiles.GetFormatNotes(scene, exportFormat)).Distinct().ToArray())
+        {
+            LevelDiagnostics = scene.LevelDiagnostics
+        };
     }
 
     public static string GetExtension(SmoLevelExportFormat format) => format switch

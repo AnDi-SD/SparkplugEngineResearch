@@ -8,7 +8,7 @@ Microsoft и выполнит тихую установку. Windows может 
 
 В интерфейсе Viewer доступны:
 
-- **Экспорт…** — запускает `tools/SmoExporter/SmoExporter.Gui.exe` 0.7.0 и передаёт модель вместе с каталогом анимаций;
+- **Экспорт…** — запускает `tools/SmoExporter/SmoExporter.Gui.exe` 0.6.0 и передаёт модель вместе с каталогом анимаций;
 - **Импорт…** — запускает `tools/SmoImporter/SmoImporter.Gui.exe` 0.6.1 с текущей моделью как шаблоном;
 - **Отключить волосы Блум** в секции **Патчи** вкладки **Игра** — запускает
   `tools/WinxHairPatcher/WinxHairPatcher.Gui.exe` 0.2.0. Если Viewer уже нашёл

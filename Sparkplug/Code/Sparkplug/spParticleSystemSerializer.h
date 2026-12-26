@@ -7,6 +7,8 @@ namespace sparkplug::reconstruction
     class spParticleSystemSerializer final : public spRenderableSerializer
     {
     public:
+        explicit spParticleSystemSerializer(bool allowUnsupportedCpuPoolForTools = false) noexcept
+            : allowUnsupportedCpuPoolForTools_(allowUnsupportedCpuPoolForTools) {}
         static constexpr spClassID ClassID=0x047F310F;
         [[nodiscard]] static const spRTTIRecord& StaticRTTI() noexcept;
         [[nodiscard]] const spRTTIRecord& vfunc_18() const noexcept override;
@@ -17,6 +19,7 @@ namespace sparkplug::reconstruction
         bool WritePayloadWithContextForAnalysis(spSerializerManager&,spStream&,const spBaseObject&,std::string*) const override;
         bool IndexRelationshipsWithContextForAnalysis(spSerializerManager&,spBaseObject&) const override;
     private:
+        bool allowUnsupportedCpuPoolForTools_;
         bool WriteFields(spSerializerManager*,spStream&,const spBaseObject&,std::string*) const;
     };
 }

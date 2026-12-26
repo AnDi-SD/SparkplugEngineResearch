@@ -25,19 +25,12 @@ public static class SmoBakedTextures
             .Select(texture => texture?.ObjectIndex ?? -1).DefaultIfEmpty(-1).Max();
         var images = new Dictionary<(string Hash, bool Blend), SmoExportTexture>();
         var outcomes = new Dictionary<(Vector2[] Uv, Vector4[] Colors, Vector4? UniformColor, uint[] Indices,
-            SmoExportTexture? Base, Vector4 Tint, bool Blend, StaticOverlay? Overlay), BakeOutcome>();
+            SmoExportTexture? Base, Vector4 Tint, bool Blend, StaticOverlay? Overlay, byte? Cutoff), BakeOutcome>();
         var warnings = scene.Warnings.ToList();
+        var diagnostics = scene.Diagnostics.ToList();
+        var summary = scene.SummaryNotes.ToList();
         var result = new List<SmoExportMesh>(scene.Meshes.Count);
         var remappedStreams = new Dictionary<(Array Data, uint[] Vertices), Array>();
-        T[] Remap<T>(T[] data, uint[]? sourceVertices)
-        {
-            if (sourceVertices is null || data.Length == 0)
-                return data;
-            var key = (data, sourceVertices);
-            if (!remappedStreams.TryGetValue(key, out Array? remapped))
-                remappedStreams.Add(key, remapped = sourceVertices.Select(index => data[(int)index]).ToArray());
-            return (T[])remapped;
-        }
         int atlasCount = 0;
         int enlargedCount = 0;
         int overlayCount = 0;
@@ -57,25 +50,27 @@ public static class SmoBakedTextures
                 result.Add(mesh);
                 continue;
             }
+            byte? vertexDiffuseCutoff = overlay is null ? GetVertexDiffuseCutoff(mesh) : null;
             if (overlay is null && (mesh.EffectTexture is not null || mesh.LoadedMaterial is { } material &&
-                (material.Passes.Count > 1 || material.ColorControllerId != 0 || material.Passes.Any(pass =>
-                    pass.Layers.Count > 1 || pass.Layers.Any(layer => layer.Animation is not null || layer.UvEnabled)))))
+                (material.Passes.Count > 1 || SmoMaterialFrameProjection.HasMaterialControllers(material) ||
+                    material.Passes.Any(pass => pass.Layers.Count > 1) ||
+                    material.ColorControllerId != 0 && vertexDiffuseCutoff is null)))
             {
-                warnings.Add($"COLOR_BAKE_SKIPPED: Model [{mesh.RenderableObjectIndex}] {mesh.Name}: separate material passes or controllers affect the result.");
+                AddSkipped(mesh, "separate material passes or controllers affect the result.");
                 result.Add(mesh);
                 continue;
             }
 
             bool blend = overlay is null && mesh.UsesAlphaBlend;
+            Vector4 tint = vertexDiffuseCutoff.HasValue ? Vector4.One : mesh.MaterialColor;
+            if (!blend)
+                tint.W = 1f;
             var key = (mesh.TextureCoordinates0, mesh.Colors, mesh.UniformVertexColor, mesh.TriangleIndices, mesh.Texture,
-                mesh.MaterialColor, blend, overlay);
+                tint, blend, overlay, vertexDiffuseCutoff);
             if (!outcomes.TryGetValue(key, out BakeOutcome? outcome))
             {
                 try
                 {
-                    Vector4 tint = mesh.MaterialColor;
-                    if (!mesh.UsesAlphaBlend)
-                        tint.W = 1f;
                     var source = mesh.Texture is { } texture
                         ? new DecodedColorTexture(texture.Width, texture.Height, texture.Bgra32Pixels, mesh.UsesAlphaBlend)
                         : null;
@@ -83,6 +78,10 @@ public static class SmoBakedTextures
                     var baked = overlay is null ? BakeMesh(mesh, tint, source, size ?? 512, atlasSize) :
                         TextureColorBaker.BakeOverlay(overlay.BaseUv, overlay.OverlayUv, GetOverlayColors(mesh), mesh.TriangleIndices,
                             Decode(overlay.Base, useAlpha: false), Decode(overlay.Overlay, useAlpha: true), atlasSize);
+                    if (vertexDiffuseCutoff is > 0)
+                        for (int alpha = 3; alpha < baked.Bgra32.Length; alpha += 4)
+                            if (baked.Bgra32[alpha] < vertexDiffuseCutoff.Value)
+                                baked.Bgra32[alpha] = 0;
                     var imageKey = (Convert.ToHexString(SHA256.HashData(baked.Bgra32)), blend);
                     if (!images.TryGetValue(imageKey, out var image))
                     {
@@ -91,21 +90,21 @@ public static class SmoBakedTextures
                             baked.Width, baked.Height, baked.Bgra32);
                         images.Add(imageKey, image);
                     }
-                    outcome = new(image, baked.TextureCoordinates, baked.SourceVertices, baked.TriangleIndices, null);
+                    outcome = new(image, baked with { Bgra32 = [] }, null);
                 }
                 catch (InvalidDataException exception)
                 {
-                    outcome = new(null, null, null, null, exception.Message);
+                    outcome = new(null, null, exception.Message);
                 }
                 outcomes.Add(key, outcome);
             }
             if (outcome.Error is not null)
             {
-                warnings.Add($"COLOR_BAKE_SKIPPED: Model [{mesh.RenderableObjectIndex}] {mesh.Name}: {outcome.Error}");
+                AddSkipped(mesh, outcome.Error);
                 result.Add(mesh);
                 continue;
             }
-            if (outcome.SourceVertices is not null)
+            if (outcome.Baked!.SourceVertices is not null)
                 atlasCount++;
             if (size is null && outcome.Texture?.Width > 512)
                 enlargedCount++;
@@ -114,42 +113,72 @@ public static class SmoBakedTextures
                 overlayCount++;
                 resolvedLayers.Add(mesh.LoadedMaterial!.ObjectIndex);
             }
-            result.Add(mesh with
-            {
-                Texture = outcome.Texture,
-                TextureCoordinates0 = outcome.Uv!,
-                Positions = Remap(mesh.Positions, outcome.SourceVertices),
-                Normals = Remap(mesh.Normals, outcome.SourceVertices),
-                TextureCoordinates1 = Remap(mesh.TextureCoordinates1, outcome.SourceVertices),
-                BlendWeights = Remap(mesh.BlendWeights, outcome.SourceVertices),
-                JointIndices = Remap(mesh.JointIndices, outcome.SourceVertices),
-                TriangleIndices = outcome.TriangleIndices ?? mesh.TriangleIndices,
-                Colors = [],
-                UniformVertexColor = null,
-                StaticOverlayBaked = overlay is not null,
-                MaterialColor = Vector4.One,
-                UsesAlphaBlend = blend
-            });
+            result.Add(ApplyTexture(mesh, outcome.Texture!, outcome.Baked, blend, remappedStreams) with
+                { StaticOverlayBaked = overlay is not null });
         }
         if (overlayCount > 0)
         {
             foreach (int resolved in resolvedLayers)
                 if (!result.Any(mesh => mesh.LoadedMaterial?.ObjectIndex == resolved && !mesh.StaticOverlayBaked))
                     warnings.Remove(SmoSceneBuilder.LayerProjectionWarning(resolved));
-            warnings.Add(opaqueBasesOnly
+            summary.Add(opaqueBasesOnly
                 ? $"STATIC_OPAQUE_BASE_BAKED: {overlayCount} mesh variants use an opaque base with a zero-alpha overlay."
                 : $"STATIC_OVERLAY_BAKED: {overlayCount} mesh variants compose an opaque base and source-alpha overlay.");
         }
         if (opaqueBasesOnly && overlayCount == 0 && warnings.Count == scene.Warnings.Count)
             return scene;
         if (atlasCount > 0)
-            warnings.Add($"COLOR_BAKE_ATLAS: {atlasCount} mesh variants use separate UV charts per triangle. Texture detail depends on atlas resolution.");
+            summary.Add($"COLOR_BAKE_ATLAS: {atlasCount} mesh variants use separate UV charts per triangle. Texture detail depends on atlas resolution.");
         if (enlargedCount > 0)
-            warnings.Add($"COLOR_BAKE_ATLAS_SIZE: {enlargedCount} mesh variants needed a larger atlas than 512 pixels to fit their charts.");
-        return scene with { Meshes = result, Warnings = warnings.Distinct().ToArray() };
+            summary.Add($"COLOR_BAKE_ATLAS_SIZE: {enlargedCount} mesh variants needed a larger atlas than 512 pixels to fit their charts.");
+        var messages = warnings.ToHashSet(StringComparer.Ordinal);
+        return scene with
+        {
+            Meshes = result,
+            Warnings = warnings.Distinct().ToArray(),
+            Diagnostics = diagnostics.Where(issue => messages.Contains(issue.Message)).Distinct().ToArray(),
+            SummaryNotes = summary
+        };
+
+        void AddSkipped(SmoExportMesh mesh, string reason)
+        {
+            string message = $"COLOR_BAKE_SKIPPED: Model [{mesh.RenderableObjectIndex}] {mesh.Name}: {reason}";
+            warnings.Add(message);
+            diagnostics.Add(new(message, Mesh: mesh.VariantKey));
+        }
     }
 
-    private static int GetAtlasSize(int triangleIndexCount, int? requested)
+    internal static SmoExportMesh ApplyTexture(SmoExportMesh mesh, SmoExportTexture texture, BakedColorTexture baked,
+        bool blend, Dictionary<(Array Data, uint[] Vertices), Array> remappedStreams)
+    {
+        T[] Remap<T>(T[] data)
+        {
+            if (baked.SourceVertices is not uint[] vertices || data.Length == 0)
+                return data;
+            var key = (data, vertices);
+            if (!remappedStreams.TryGetValue(key, out Array? remapped))
+                remappedStreams.Add(key, remapped = vertices.Select(index => data[(int)index]).ToArray());
+            return (T[])remapped;
+        }
+
+        return mesh with
+        {
+            Texture = texture,
+            TextureCoordinates0 = baked.TextureCoordinates,
+            Positions = Remap(mesh.Positions),
+            Normals = Remap(mesh.Normals),
+            TextureCoordinates1 = Remap(mesh.TextureCoordinates1),
+            BlendWeights = Remap(mesh.BlendWeights),
+            JointIndices = Remap(mesh.JointIndices),
+            TriangleIndices = baked.TriangleIndices ?? mesh.TriangleIndices,
+            Colors = [],
+            UniformVertexColor = null,
+            MaterialColor = Vector4.One,
+            UsesAlphaBlend = blend
+        };
+    }
+
+    internal static int GetAtlasSize(int triangleIndexCount, int? requested)
     {
         if (requested is int size)
             return size;
@@ -169,12 +198,34 @@ public static class SmoBakedTextures
         return colors;
     }
 
+    private static byte? GetVertexDiffuseCutoff(SmoExportMesh mesh)
+    {
+        if (mesh.LoadedMaterial is not { RenderStates.Count: > 8 } material || material.RenderStates[8] != 2 ||
+            mesh.MaterialDraw?.Passes is not [var pass] ||
+            pass.Raster is not { KnownMask: 65535, LightingEnable: 0, FillMode: 3, ShadeMode: 2 } raster ||
+            pass.Stages is not [{ KnownMask: 1023 } stage, { KnownMask: 1023, ColorOperation: 1 }, ..] ||
+            stage.Texture?.ObjectIndex != mesh.Texture?.ObjectIndex)
+            return null;
+        if (mesh.Texture is not null && stage is not
+            { ColorOperation: 4, AlphaOperation: 4, AddressU: 1, AddressV: 1, Coordinates: 0, TransformFlags: 0 })
+            return null;
+
+        if (raster.BlendEnable != 0 && raster is not
+            ({ SourceBlend: 2, DestinationBlend: 1 } or { SourceBlend: 5, DestinationBlend: 6 }))
+            return null;
+        if (SmoSceneBuilder.AllSamplesPassAlphaTest(raster))
+            return 0;
+        return mesh.UsesAlphaBlend && raster is
+            { SourceBlend: 5, DestinationBlend: 6, AlphaFunction: 7, AlphaReference: <= byte.MaxValue }
+            ? (byte)raster.AlphaReference : null;
+    }
+
     private static StaticOverlay? GetStaticOverlay(SmoExportMesh mesh)
     {
         if (mesh.EffectTexture is not null || mesh.LoadedMaterial is not { ColorControllerId: 0 } material ||
             material.RenderStates.Count <= 8 || material.RenderStates[8] != 2 ||
             material.Passes.Count != 2 || material.Passes.Any(pass => pass.Layers is not [
-                { Animation: null, UvEnabled: false }]) ||
+                { Animation: null, UvEnabled: false, UvControllerId: 0 }]) ||
             mesh.MaterialDraw?.Passes is not [var basePass, var overlayPass] ||
             !MatchesRaster(basePass.Raster, source: 2, destination: 1) ||
             !MatchesRaster(overlayPass.Raster, source: 5, destination: 6) ||
@@ -223,8 +274,7 @@ public static class SmoBakedTextures
         }
     }
 
-    private sealed record BakeOutcome(SmoExportTexture? Texture, Vector2[]? Uv, uint[]? SourceVertices,
-        uint[]? TriangleIndices, string? Error);
+    private sealed record BakeOutcome(SmoExportTexture? Texture, BakedColorTexture? Baked, string? Error);
 
     private sealed record StaticOverlay(SmoTexture Base, SmoTexture Overlay, Vector2[] BaseUv, Vector2[] OverlayUv);
 }

@@ -47,7 +47,7 @@ public static class SmoExportSceneSplitter
             (SmoExportResourceTypes.Meshes |
              SmoExportResourceTypes.Materials |
              SmoExportResourceTypes.Textures);
-        return scene with
+        return SmoExportDiagnostics.Restrict(scene with
         {
             Resources = resources,
             SceneMode = SmoExportSceneMode.SeparateMeshes,
@@ -55,7 +55,8 @@ public static class SmoExportSceneSplitter
             MeshPlacements = [placement],
             Nodes = [],
             Skins = [],
-            Animations = []
-        };
+            Animations = [],
+            SummaryNotes = []
+        }, scene.MeshPlacements.Where(value => value.EffectiveMeshKey == key).ToArray(), includeAnimations: false);
     }
 }
