@@ -8,6 +8,9 @@
     <Project Path="tools/WinxHairPatcher/WinxHairPatcher.Gui/WinxHairPatcher.Gui.csproj" />
     <Project Path="tools/WinxHairPatcher/WinxHairPatcher.Tests/WinxHairPatcher.Tests.csproj" />
   </Folder>
+  <Folder Name="/Tools/WinxSaveEditor/">
+    <Project Path="tools/WinxSaveEditor/WinxSaveEditor.csproj" />
+  </Folder>
   <Folder Name="/Tools/SmoExporter/">
     <Project Path="tools/SmoExporter/SmoExporter.Core/SmoExporter.Core.csproj" />
     <Project Path="tools/SmoExporter/SmoExporter.Cli/SmoExporter.Cli.csproj" />

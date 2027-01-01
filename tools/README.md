@@ -10,6 +10,7 @@
 | SmoImporter | Перенос модели и материалов в целевой SMO | [Открыть](SmoImporter/README.md) |
 | SmoLVLcreator | Редактор размещений и поддерживаемых свойств SMO-сцены | [Открыть](SmoLVLcreator/README.md) |
 | WinxHairPatcher | Настройка внешних волос Bloom в совместимом PC EXE | [Открыть](WinxHairPatcher/README.md) |
+| WinxSaveEditor | Редактирование PC-сохранений WXS по контрольным точкам и в HEX | [Открыть](WinxSaveEditor/README.md) |
 | SanToVmd | Перенос SAN-анимаций тела и пальцев на MMD-модель | [Открыть](SanToVmd/README.md) |
 | WinxRemix | Экспериментальный адаптер Winx Club к RTX Remix | [Открыть](WinxRemix/README.md) |
 | WinxCoop | Исследование LAN-кооператива для двух игроков в оригинальной Winx Club | [Открыть](WinxCoop/README.md) |
